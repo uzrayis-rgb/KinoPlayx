@@ -11,6 +11,8 @@ interface MiniAppCatalogProps {
   categories: Category[];
   loading: boolean;
   checkingWatchMovieId: string | null;
+  isAdmin?: boolean;
+  onOpenAdmin?: () => void;
   onChangeLang: (lang: AppLanguage) => void;
   onWatchMovie: (movie: Movie) => void;
 }
@@ -21,6 +23,8 @@ export function MiniAppCatalog({
   categories,
   loading,
   checkingWatchMovieId,
+  isAdmin = false,
+  onOpenAdmin,
   onChangeLang,
   onWatchMovie,
 }: MiniAppCatalogProps) {
@@ -66,29 +70,43 @@ export function MiniAppCatalog({
 
   return (
     <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col">
-      {/* Compact single-row header — FILMPLAYX logo + language toggle only */}
+      {/* Compact single-row header — FILMPLAYX logo + admin button (for verified admin only) + language toggle */}
       <header className="sticky top-0 z-30 h-14 bg-[#08080A]/92 backdrop-blur-md border-b border-[#26262F]">
-        <div className="max-w-7xl h-full mx-auto px-4 flex items-center justify-between gap-4">
+        <div className="max-w-7xl h-full mx-auto px-4 flex items-center justify-between gap-3">
           <FilmplayxLogo size="sm" />
-          <div className="inline-flex items-center border border-[#26262F] rounded-lg overflow-hidden text-xs font-semibold shrink-0">
-            <button
-              type="button"
-              onClick={() => onChangeLang('uz')}
-              className={`px-3 min-h-[36px] transition-colors cursor-pointer ${
-                isUz ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6] hover:text-[#F5F5F7]'
-              }`}
-            >
-              UZ
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeLang('ru')}
-              className={`px-3 min-h-[36px] transition-colors cursor-pointer ${
-                !isUz ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6] hover:text-[#F5F5F7]'
-              }`}
-            >
-              RU
-            </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {isAdmin && onOpenAdmin ? (
+              <button
+                type="button"
+                onClick={() => {
+                  hapticImpact('light');
+                  onOpenAdmin();
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-[#18181F] border border-[#C81E2B]/60 hover:bg-[#C81E2B]/15 text-xs font-semibold text-[#F5F5F7] whitespace-nowrap cursor-pointer"
+              >
+                🔐 Admin panel
+              </button>
+            ) : null}
+            <div className="inline-flex items-center border border-[#26262F] rounded-lg overflow-hidden text-xs font-semibold shrink-0">
+              <button
+                type="button"
+                onClick={() => onChangeLang('uz')}
+                className={`px-3 min-h-[36px] transition-colors cursor-pointer ${
+                  isUz ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6] hover:text-[#F5F5F7]'
+                }`}
+              >
+                UZ
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLang('ru')}
+                className={`px-3 min-h-[36px] transition-colors cursor-pointer ${
+                  !isUz ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6] hover:text-[#F5F5F7]'
+                }`}
+              >
+                RU
+              </button>
+            </div>
           </div>
         </div>
       </header>

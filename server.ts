@@ -568,15 +568,17 @@ async function loadPublicCategories(): Promise<PublicCategory[]> {
     .sort((a, b) => a.sortOrder - b.sortOrder);
 }
 
-async function loadMandatoryChannels(): Promise<PublicMandatoryChannel[]> {
-  const docs = await fetchPublicCollection('mandatory_channels', 50);
+async function loadAllMandatoryChannels(): Promise<
+  Array<PublicMandatoryChannel & { sortOrder: number; createdAt: string; updatedAt: string }>
+> {
+  const docs = await fetchPublicCollection('mandatory_channels', 100);
   return docs
     .map(({ id: docId, fields: f }) => {
       const rawType = readRestString(f, 'channelType');
       const channelType: PublicMandatoryChannel['channelType'] =
         rawType === 'private' || rawType === 'join_request' || rawType === 'public'
           ? rawType
-          : undefined;
+          : 'public';
       return {
         id: readRestString(f, 'id') || docId,
         title: readRestString(f, 'title'),
@@ -585,9 +587,23 @@ async function loadMandatoryChannels(): Promise<PublicMandatoryChannel[]> {
         inviteUrl: readRestString(f, 'inviteUrl'),
         channelType,
         isEnabled: readRestBool(f, 'isEnabled'),
+        sortOrder: readRestNumber(f, 'sortOrder'),
+        createdAt: readRestString(f, 'createdAt'),
+        updatedAt: readRestString(f, 'updatedAt'),
       };
     })
-    .filter((c) => c.id && c.isEnabled && c.channelId);
+    .filter((c) => c.id && c.channelId)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+async function loadMandatoryChannels(): Promise<PublicMandatoryChannel[]> {
+  const all = await loadAllMandatoryChannels();
+  return all.filter((c) => c.isEnabled);
+}
+
+function isAdminTelegramUser(userId: number): boolean {
+  if (!Number.isInteger(userId) || userId <= 0) return false;
+  return ADMIN_TELEGRAM_IDS.has(String(userId));
 }
 
 let activeBotUsername = TELEGRAM_BOT_USERNAME;
@@ -628,6 +644,7 @@ const botDeps: BotDependencies = {
   get botUsername() {
     return activeBotUsername;
   },
+  isAdminUser: isAdminTelegramUser,
   telegramCall,
   sendWelcomePhoto,
   loadMovies: loadPublicMovies,
@@ -636,13 +653,29 @@ const botDeps: BotDependencies = {
   log: logBot,
 };
 
-// Startup Telegram Bot verification + webhook/polling recovery
+// Startup Telegram Bot verification + command registration
 async function configureBotCommands(): Promise<void> {
-  await telegramCall('setMyCommands', {
-    commands: [
-      { command: 'start', description: 'FILMPLAYX — Filmlar olamiga kirish' },
-    ],
+  const commands = [
+    { command: 'start', description: 'FILMPLAYX — Filmlar olamiga kirish' },
+    { command: 'admin', description: 'Admin panel (faqat administrator)' },
+  ];
+
+  const defaultCmdResp = await telegramCall('setMyCommands', { commands });
+  const privateCmdResp = await telegramCall('setMyCommands', {
+    commands,
+    scope: { type: 'all_private_chats' },
   });
+
+  if (defaultCmdResp.ok && privateCmdResp.ok) {
+    logBot('info', 'bot_commands_registered', { commands: commands.map((c) => c.command) });
+  } else {
+    logBot('warn', 'bot_commands_register_partial', {
+      defaultOk: defaultCmdResp.ok,
+      privateOk: privateCmdResp.ok,
+      defaultError: defaultCmdResp.description,
+      privateError: privateCmdResp.description,
+    });
+  }
 
   if (APP_URL && isSafeHttpsUrl(APP_URL)) {
     const menuResp = await telegramCall('setChatMenuButton', {
@@ -654,6 +687,8 @@ async function configureBotCommands(): Promise<void> {
     });
     if (menuResp.ok) {
       logBot('info', 'miniapp_menu_button_configured', { appUrl: APP_URL });
+    } else {
+      logBot('warn', 'miniapp_menu_button_failed', { error: menuResp.description });
     }
   }
 }
@@ -794,18 +829,30 @@ async function initTelegramBotOnStartup(): Promise<void> {
           'TELEGRAM_WEBHOOK_SECRET contained characters outside [A-Za-z0-9_-] or exceeded 256 chars; using a deterministic SHA-256 hex digest for Telegram setWebhook and verification.',
       });
     }
-    const info = await telegramCall<{ url?: string; pending_update_count?: number }>('getWebhookInfo');
-    if (!info.ok || info.result?.url !== targetWebhookUrl) {
+    const requiredUpdates = ['message', 'callback_query', 'chat_join_request', 'chat_member'];
+    const info = await telegramCall<{
+      url?: string;
+      pending_update_count?: number;
+      allowed_updates?: string[];
+      last_error_message?: string;
+    }>('getWebhookInfo');
+    const existingAllowed = new Set(info.result?.allowed_updates || []);
+    const hasAllUpdates = requiredUpdates.every((u) => existingAllowed.has(u));
+
+    if (!info.ok || info.result?.url !== targetWebhookUrl || !hasAllUpdates) {
       const payload: Record<string, unknown> = {
         url: targetWebhookUrl,
-        allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member'],
+        allowed_updates: requiredUpdates,
       };
       if (TELEGRAM_WEBHOOK_SECRET) {
         payload.secret_token = TELEGRAM_WEBHOOK_SECRET;
       }
       const setResp = await telegramCall('setWebhook', payload);
       if (setResp.ok) {
-        logBot('info', 'webhook_auto_configured', { webhookUrl: targetWebhookUrl });
+        logBot('info', 'webhook_auto_configured', {
+          webhookUrl: targetWebhookUrl,
+          allowedUpdates: requiredUpdates,
+        });
       } else {
         logBot('error', 'webhook_auto_configure_failed', { error: setResp.description });
       }
@@ -813,6 +860,7 @@ async function initTelegramBotOnStartup(): Promise<void> {
       logBot('info', 'webhook_already_configured', {
         webhookUrl: targetWebhookUrl,
         pendingUpdates: info.result?.pending_update_count ?? 0,
+        ...(info.result?.last_error_message ? { lastError: info.result.last_error_message } : {}),
       });
     }
   } else {
@@ -858,7 +906,53 @@ const uploadPosterSchema = z.object({
   dataUrl: z.string().min(32).max(2_200_000),
 });
 
-app.post('/api/admin/upload-poster', rateLimit(30), verifyAdminRequest, (req: AuthedRequest, res: Response) => {
+interface TelegramAdminRequest extends Request {
+  telegramAdmin?: {
+    id: number;
+    first_name: string;
+    username?: string;
+  };
+}
+
+function verifyTelegramAdminRequest(req: TelegramAdminRequest, res: Response, next: NextFunction): void {
+  const initData = typeof req.body?.initData === 'string' ? req.body.initData : '';
+  if (!initData) {
+    res.status(401).json({ ok: false, error: 'Missing Telegram initData.' });
+    return;
+  }
+  if (!TELEGRAM_BOT_TOKEN) {
+    res.status(503).json({ ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured on the server.' });
+    return;
+  }
+  const verified = validateTelegramInitData(initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    logBot('warn', 'miniapp_admin_initdata_rejected', { reason: verified.error });
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  if (!isAdminTelegramUser(verified.user.id)) {
+    logBot('warn', 'miniapp_admin_access_denied', { userId: verified.user.id });
+    res.status(403).json({ ok: false, error: '⛔ Sizda administrator huquqi yo‘q.' });
+    return;
+  }
+  req.telegramAdmin = {
+    id: verified.user.id,
+    first_name: verified.user.first_name,
+    username: verified.user.username,
+  };
+  next();
+}
+
+function verifyWebOrTelegramAdmin(req: AuthedRequest & TelegramAdminRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    void verifyAdminRequest(req, res, next);
+    return;
+  }
+  verifyTelegramAdminRequest(req, res, next);
+}
+
+app.post('/api/admin/upload-poster', rateLimit(30), verifyWebOrTelegramAdmin, (req: AuthedRequest & TelegramAdminRequest, res: Response) => {
   const parsed = uploadPosterSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ ok: false, error: 'Invalid image payload.' });
@@ -1409,6 +1503,412 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
   }
 });
 
+// ================== TELEGRAM MINI APP ADMIN API (backend-verified initData + ADMIN_TELEGRAM_IDS) ==================
+function isSafePosterUrlValue(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return true;
+  if (/^\/api\/posters\/[a-zA-Z0-9_-]{4,80}\.(jpg|png|webp)$/.test(trimmed)) return true;
+  if (/^\/src\/assets\/[a-zA-Z0-9_./-]{1,200}$/.test(trimmed) && !trimmed.includes('..')) return true;
+  return isSafeHttpsUrl(trimmed);
+}
+
+function sanitizeDocId(raw: string, prefix: string): string {
+  const clean = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 100);
+  if (clean.length >= 2) return clean;
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function requireAdminDb(res: Response): Firestore | null {
+  if (!adminFirestore) {
+    res.status(503).json({
+      ok: false,
+      error: 'Serverda Firestore Admin ulanishi mavjud emas (FIREBASE_SERVICE_ACCOUNT_JSON).',
+    });
+    return null;
+  }
+  return adminFirestore;
+}
+
+// 1. Admin overview (movies, categories, ALL channels including disabled, bot stats)
+app.post('/api/miniapp/admin/overview', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  try {
+    const [movies, categories, channels, users, pendingJoinRequests, webhookInfo] = await Promise.all([
+      loadMiniAppMovies(),
+      loadPublicCategories(),
+      loadAllMandatoryChannels(),
+      botStore.listUsers(500),
+      botStore.getPendingJoinRequestCount(),
+      TELEGRAM_BOT_TOKEN
+        ? telegramCall<{ url?: string; pending_update_count?: number; last_error_message?: string }>('getWebhookInfo')
+        : Promise.resolve(null),
+    ]);
+
+    res.json({
+      ok: true,
+      adminUserId: req.telegramAdmin?.id,
+      movies,
+      categories,
+      channels,
+      stats: {
+        moviesCount: movies.length,
+        categoriesCount: categories.length,
+        enabledChannelsCount: channels.filter((c) => c.isEnabled).length,
+        totalChannelsCount: channels.length,
+        registeredUsersCount: users.length,
+        pendingJoinRequests,
+        botMode: activeMode,
+        botUsername: activeBotUsername || '',
+        storageMode: botStore.getStorageMode(),
+        firestoreAdminReady: Boolean(adminFirestore),
+        webhookUrl: webhookInfo && webhookInfo.ok ? webhookInfo.result?.url || '' : '',
+        webhookPendingUpdates: webhookInfo && webhookInfo.ok ? webhookInfo.result?.pending_update_count ?? 0 : 0,
+        webhookLastError: webhookInfo && webhookInfo.ok ? webhookInfo.result?.last_error_message || '' : '',
+      },
+    });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_overview_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Admin maʼlumotlarini yuklashda xatolik yuz berdi.' });
+  }
+});
+
+// 2. Save (create or update) a movie
+const miniAppAdminMovieSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  id: z.string().max(128).optional(),
+  code: z.string().trim().min(2).max(32).regex(/^[A-Za-z0-9-]+$/),
+  titleUz: z.string().trim().min(1).max(180),
+  titleRu: z.string().trim().min(1).max(180).optional(),
+  descriptionUz: z.string().trim().min(1).max(3000),
+  descriptionRu: z.string().trim().min(1).max(3000).optional(),
+  releaseYear: z.coerce.number().int().min(1900).max(2035),
+  durationMinutes: z.coerce.number().int().min(1).max(1200).optional(),
+  language: z.string().trim().min(1).max(60).optional(),
+  quality: z.string().trim().max(40).optional(),
+  categoryIds: z.array(z.string().min(1).max(128)).max(10).optional(),
+  posterUrl: z.string().trim().max(600).optional(),
+  telegramPostUrl: z.string().trim().min(10).max(300),
+  isFeatured: z.boolean().optional(),
+  isPremiumOnly: z.boolean().optional(),
+});
+
+app.post('/api/miniapp/admin/movies/save', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminMovieSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: parsed.error.issues[0]?.message || 'Film maʼlumotlari notoʻgʻri.' });
+    return;
+  }
+  const d = parsed.data;
+  const posterUrl = (d.posterUrl || '').trim();
+  if (!isSafePosterUrlValue(posterUrl)) {
+    res.status(400).json({ ok: false, error: 'Poster havolasi notoʻgʻri (HTTPS yoki yuklangan rasm boʻlishi kerak).' });
+    return;
+  }
+  const parsedPost = parseTelegramPostUrlStrict(d.telegramPostUrl);
+  if (!parsedPost) {
+    res.status(400).json({ ok: false, error: 'Toʻgʻri Telegram post havolasini kiriting (masalan: https://t.me/kanal/123).' });
+    return;
+  }
+
+  try {
+    const id = d.id && d.id.trim() ? sanitizeDocId(d.id, 'mv') : sanitizeDocId('', 'mv');
+    const ref = db.collection('movies').doc(id);
+    const existingSnap = await ref.get();
+    const existingData = existingSnap.exists ? (existingSnap.data() as Record<string, unknown>) : null;
+    const now = new Date().toISOString();
+
+    const titleRu = d.titleRu?.trim() || d.titleUz;
+    const descriptionRu = d.descriptionRu?.trim() || d.descriptionUz;
+    const movieDoc = {
+      id,
+      code: d.code.toUpperCase(),
+      titleUz: d.titleUz,
+      titleRu,
+      titleLowerUz: d.titleUz.toLowerCase(),
+      titleLowerRu: titleRu.toLowerCase(),
+      descriptionUz: d.descriptionUz,
+      descriptionRu,
+      releaseYear: d.releaseYear,
+      categoryIds: d.categoryIds || [],
+      durationMinutes: d.durationMinutes || 100,
+      language: d.language?.trim() || "O'zbekcha",
+      quality: d.quality?.trim() || '',
+      posterUrl,
+      telegramChannelId: parsedPost.channelId,
+      telegramMessageId: parsedPost.messageId,
+      telegramPostUrl: parsedPost.normalizedUrl,
+      isFeatured: Boolean(d.isFeatured),
+      isPremiumOnly: Boolean(d.isPremiumOnly),
+      viewsCount: typeof existingData?.viewsCount === 'number' ? existingData.viewsCount : 0,
+      telegramOpensCount: typeof existingData?.telegramOpensCount === 'number' ? existingData.telegramOpensCount : 0,
+      searchHitsCount: typeof existingData?.searchHitsCount === 'number' ? existingData.searchHitsCount : 0,
+      ratingSum: typeof existingData?.ratingSum === 'number' ? existingData.ratingSum : 0,
+      ratingCount: typeof existingData?.ratingCount === 'number' ? existingData.ratingCount : 0,
+      averageRating: typeof existingData?.averageRating === 'number' ? existingData.averageRating : 0,
+      createdAt: typeof existingData?.createdAt === 'string' ? existingData.createdAt : now,
+      updatedAt: now,
+    };
+
+    await ref.set(movieDoc);
+    logBot('info', 'miniapp_admin_movie_saved', { adminId: req.telegramAdmin?.id, movieId: id });
+    res.json({ ok: true, movie: movieDoc });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_movie_save_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Filmni bazaga saqlab boʻlmadi.' });
+  }
+});
+
+// 3. Delete a movie
+const miniAppAdminDeleteSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  id: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+});
+
+app.post('/api/miniapp/admin/movies/delete', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminDeleteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid movie ID.' });
+    return;
+  }
+  try {
+    await db.collection('movies').doc(parsed.data.id).delete();
+    logBot('info', 'miniapp_admin_movie_deleted', { adminId: req.telegramAdmin?.id, movieId: parsed.data.id });
+    res.json({ ok: true, id: parsed.data.id });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_movie_delete_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Filmni oʻchirib boʻlmadi.' });
+  }
+});
+
+// 4. Save (create or update) a category
+const miniAppAdminCategorySchema = z.object({
+  initData: z.string().min(1).max(8192),
+  id: z.string().max(128).optional(),
+  slug: z.string().trim().min(1).max(64).regex(/^[a-z0-9-]+$/),
+  nameUz: z.string().trim().min(1).max(80),
+  nameRu: z.string().trim().min(1).max(80).optional(),
+  sortOrder: z.coerce.number().int().min(0).max(10000).optional(),
+});
+
+app.post('/api/miniapp/admin/categories/save', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminCategorySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: parsed.error.issues[0]?.message || 'Kategoriya maʼlumotlari notoʻgʻri.' });
+    return;
+  }
+  const d = parsed.data;
+  try {
+    const id = d.id && d.id.trim() ? sanitizeDocId(d.id, 'cat') : sanitizeDocId(d.slug, 'cat');
+    const ref = db.collection('categories').doc(id);
+    const existingSnap = await ref.get();
+    const existingData = existingSnap.exists ? (existingSnap.data() as Record<string, unknown>) : null;
+    const now = new Date().toISOString();
+
+    const categoryDoc = {
+      id,
+      slug: d.slug,
+      nameUz: d.nameUz,
+      nameRu: d.nameRu?.trim() || d.nameUz,
+      isPremiumOnly: Boolean(existingData?.isPremiumOnly),
+      sortOrder: typeof d.sortOrder === 'number' ? d.sortOrder : 10,
+      createdAt: typeof existingData?.createdAt === 'string' ? existingData.createdAt : now,
+      updatedAt: now,
+    };
+
+    await ref.set(categoryDoc);
+    logBot('info', 'miniapp_admin_category_saved', { adminId: req.telegramAdmin?.id, categoryId: id });
+    res.json({ ok: true, category: categoryDoc });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_category_save_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Kategoriyani saqlab boʻlmadi.' });
+  }
+});
+
+// 5. Delete a category
+app.post('/api/miniapp/admin/categories/delete', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminDeleteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid category ID.' });
+    return;
+  }
+  try {
+    await db.collection('categories').doc(parsed.data.id).delete();
+    logBot('info', 'miniapp_admin_category_deleted', { adminId: req.telegramAdmin?.id, categoryId: parsed.data.id });
+    res.json({ ok: true, id: parsed.data.id });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_category_delete_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Kategoriyani oʻchirib boʻlmadi.' });
+  }
+});
+
+// 6. Save (create or update) a mandatory channel
+const miniAppAdminChannelSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  id: z.string().max(128).optional(),
+  title: z.string().trim().min(1).max(120),
+  channelId: z.string().trim().min(2).max(128),
+  inviteUrl: z.string().trim().min(12).max(300),
+  channelType: z.enum(['public', 'private', 'join_request']).optional(),
+  isEnabled: z.boolean().optional(),
+  sortOrder: z.coerce.number().int().min(0).max(10000).optional(),
+});
+
+app.post('/api/miniapp/admin/channels/save', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminChannelSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: parsed.error.issues[0]?.message || 'Kanal maʼlumotlari notoʻgʻri.' });
+    return;
+  }
+  const d = parsed.data;
+  if (!isSafeTelegramUrl(d.inviteUrl)) {
+    res.status(400).json({ ok: false, error: 'Invite havola https://t.me/... koʻrinishida boʻlishi kerak.' });
+    return;
+  }
+
+  try {
+    const id = d.id && d.id.trim() ? sanitizeDocId(d.id, 'ch') : sanitizeDocId('', 'ch');
+    const ref = db.collection('mandatory_channels').doc(id);
+    const existingSnap = await ref.get();
+    const existingData = existingSnap.exists ? (existingSnap.data() as Record<string, unknown>) : null;
+    const now = new Date().toISOString();
+    const cleanChannelId = d.channelId.trim();
+    const derivedUsername = cleanChannelId.startsWith('@') ? cleanChannelId.slice(1) : undefined;
+
+    const channelDoc: Record<string, unknown> = {
+      id,
+      title: d.title,
+      channelId: cleanChannelId,
+      inviteUrl: d.inviteUrl.trim(),
+      channelType: d.channelType || 'public',
+      isEnabled: typeof d.isEnabled === 'boolean' ? d.isEnabled : true,
+      sortOrder: typeof d.sortOrder === 'number' ? d.sortOrder : 10,
+      createdAt: typeof existingData?.createdAt === 'string' ? existingData.createdAt : now,
+      updatedAt: now,
+    };
+    if (derivedUsername) {
+      channelDoc.username = derivedUsername;
+    }
+
+    await ref.set(channelDoc);
+    logBot('info', 'miniapp_admin_channel_saved', { adminId: req.telegramAdmin?.id, channelId: id });
+    res.json({ ok: true, channel: channelDoc });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_channel_save_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Kanalni saqlab boʻlmadi.' });
+  }
+});
+
+// 7. Toggle channel enabled state
+const miniAppAdminToggleSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  id: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  isEnabled: z.boolean(),
+});
+
+app.post('/api/miniapp/admin/channels/toggle', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminToggleSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid toggle payload.' });
+    return;
+  }
+  try {
+    const ref = db.collection('mandatory_channels').doc(parsed.data.id);
+    await ref.update({
+      isEnabled: parsed.data.isEnabled,
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true, id: parsed.data.id, isEnabled: parsed.data.isEnabled });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_channel_toggle_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Kanal holatini yangilab boʻlmadi.' });
+  }
+});
+
+// 8. Delete a mandatory channel
+app.post('/api/miniapp/admin/channels/delete', rateLimit(40), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const db = requireAdminDb(res);
+  if (!db) return;
+
+  const parsed = miniAppAdminDeleteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid channel ID.' });
+    return;
+  }
+  try {
+    await db.collection('mandatory_channels').doc(parsed.data.id).delete();
+    logBot('info', 'miniapp_admin_channel_deleted', { adminId: req.telegramAdmin?.id, channelId: parsed.data.id });
+    res.json({ ok: true, id: parsed.data.id });
+  } catch (err) {
+    logBot('error', 'miniapp_admin_channel_delete_error', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Kanalni oʻchirib boʻlmadi.' });
+  }
+});
+
+// 9. Verify bot admin status inside a mandatory channel
+const miniAppAdminVerifyChannelSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  channelId: z.string().min(2).max(128),
+});
+
+app.post('/api/miniapp/admin/channels/verify', rateLimit(30), verifyTelegramAdminRequest, async (req: TelegramAdminRequest, res: Response) => {
+  const parsed = miniAppAdminVerifyChannelSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Kanal ID yoki @username notoʻgʻri.' });
+    return;
+  }
+  const me = await telegramCall<{ id: number }>('getMe');
+  if (!me.ok || !me.result?.id) {
+    res.status(502).json({ ok: false, error: me.description || 'Bot identity failed.' });
+    return;
+  }
+  const [chatMember, chatInfo, memberCountResp] = await Promise.all([
+    telegramCall<{ status: string; can_invite_users?: boolean }>('getChatMember', {
+      chat_id: parsed.data.channelId,
+      user_id: me.result.id,
+    }),
+    telegramCall<{ id: number; title?: string; username?: string; type?: string }>('getChat', {
+      chat_id: parsed.data.channelId,
+    }),
+    telegramCall<number>('getChatMemberCount', {
+      chat_id: parsed.data.channelId,
+    }),
+  ]);
+  if (!chatMember.ok) {
+    res.status(400).json({ ok: false, error: chatMember.description || 'Bot ushbu kanalni tekshira olmaydi.' });
+    return;
+  }
+  const isBotAdmin = chatMember.result?.status === 'administrator' || chatMember.result?.status === 'creator';
+  res.json({
+    ok: true,
+    status: chatMember.result?.status,
+    isAdmin: isBotAdmin,
+    canInviteUsers: Boolean(chatMember.result?.can_invite_users),
+    chatTitle: chatInfo.ok ? chatInfo.result?.title || '' : '',
+    chatUsername: chatInfo.ok ? chatInfo.result?.username || '' : '',
+    memberCount: memberCountResp.ok && typeof memberCountResp.result === 'number' ? memberCountResp.result : null,
+  });
+});
+
 // Subscription check endpoint (real Telegram getChatMember)
 const checkSubSchema = z.object({
   telegramUserId: z.number().int().positive(),
@@ -1477,6 +1977,14 @@ app.post('/api/telegram/webhook', rateLimit(180), (req: Request, res: Response) 
 
   const update = req.body as TelegramUpdate;
   res.status(200).json({ ok: true });
+
+  const msgText = (update?.message?.text || '').trim();
+  const cmdName = msgText.startsWith('/') ? msgText.split(/\s+/)[0].slice(0, 32) : '';
+  logBot('info', 'webhook_update_received', {
+    updateId: update?.update_id,
+    chatType: update?.message?.chat?.type || (update?.callback_query ? 'callback' : update?.chat_join_request ? 'join_request' : update?.chat_member ? 'chat_member' : 'other'),
+    ...(cmdName ? { command: cmdName } : {}),
+  });
 
   if (!TELEGRAM_BOT_TOKEN) {
     logBot('warn', 'webhook_received_without_token', { updateId: update?.update_id });
