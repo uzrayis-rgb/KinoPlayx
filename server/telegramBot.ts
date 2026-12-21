@@ -80,6 +80,11 @@ export interface BotDependencies {
   appUrl: string;
   botUsername: string;
   telegramCall: <T = unknown>(method: string, body?: Record<string, unknown>) => Promise<TelegramCallResult<T>>;
+  sendWelcomePhoto?: (
+    chatId: number,
+    caption: string,
+    replyMarkup?: { inline_keyboard: InlineButton[][] }
+  ) => Promise<TelegramCallResult>;
   loadMovies: () => Promise<PublicCatalogMovie[]>;
   loadCategories: () => Promise<PublicCategory[]>;
   loadMandatoryChannels: () => Promise<PublicMandatoryChannel[]>;
@@ -692,35 +697,76 @@ function normalizeCommand(text: string): string {
   return text.trim().split(/\s+/)[0].replace(/@[a-zA-Z0-9_]+$/, '').toLowerCase();
 }
 
-function buildMiniAppLauncher(appUrl: string, lang: BotLang): {
+export const FILMPLAYX_WELCOME_CAPTION_UZ = [
+  '🎬 XUSH KELIBSIZ — FILMPLAYX!',
+  '',
+  '🍿 Sevimli filmlaringiz va seriallaringiz olamiga xush kelibsiz!',
+  '',
+  'FILMPLAYX orqali:',
+  '🎥 Eng sara filmlar bilan tanishing.',
+  '🔥 Top kinolarni kashf eting.',
+  '⭐ Sevimli kinolaringizni saqlang.',
+  '',
+  'Barcha imkoniyatlar sodda va qulay tarzda tayyorlangan.',
+  '',
+  '👇 Kinolar olamiga kirish uchun quyidagi tugmani bosing!',
+  '',
+  'FILMPLAYX — Kino olami bir joyda.',
+].join('\n');
+
+export const FILMPLAYX_LAUNCH_BUTTON_UZ = '🎬 FILMLAR OLAMIGA KIRISH';
+
+function buildMiniAppLauncher(appUrl: string): {
   text: string;
   reply_markup?: { inline_keyboard: InlineButton[][] };
 } {
   if (!appUrl || !isSafeHttpsUrl(appUrl)) {
     return {
-      text:
-        lang === 'uz'
-          ? 'PLAYX KINO Mini App tez orada ishga tushadi. Serverda HTTPS APP_URL sozlanganligini tekshiring.'
-          : 'PLAYX KINO Mini App скоро будет доступен. Проверьте настройку HTTPS APP_URL на сервере.',
+      text: [
+        FILMPLAYX_WELCOME_CAPTION_UZ,
+        '',
+        'Mini App havolasi tez orada faollashtiriladi (serverda HTTPS APP_URL sozlanishi kerak).',
+      ].join('\n'),
     };
   }
 
   return {
-    text:
-      lang === 'uz'
-        ? "PLAYX KINO’ga xush kelibsiz!\n\nFilmlarni ko‘rish uchun quyidagi tugma orqali Mini App’ni oching."
-        : 'Добро пожаловать в PLAYX KINO!\n\nОткройте Mini App по кнопке ниже, чтобы смотреть фильмы.',
+    text: FILMPLAYX_WELCOME_CAPTION_UZ,
     reply_markup: {
       inline_keyboard: [
         [
           {
-            text: lang === 'uz' ? '🎬 PLAYX KINO’ni ochish' : '🎬 Открыть PLAYX KINO',
+            text: FILMPLAYX_LAUNCH_BUTTON_UZ,
             web_app: { url: appUrl },
           },
         ],
       ],
     },
   };
+}
+
+async function sendWelcomeLauncher(
+  deps: BotDependencies,
+  chatId: number,
+  launcher: { text: string; reply_markup?: { inline_keyboard: InlineButton[][] } }
+): Promise<'photo' | 'text' | 'failed'> {
+  if (deps.sendWelcomePhoto) {
+    const photoResp = await deps.sendWelcomePhoto(chatId, launcher.text, launcher.reply_markup);
+    if (photoResp.ok) {
+      return 'photo';
+    }
+    deps.log('warn', 'welcome_photo_fallback_to_text', {
+      chatId,
+      error: photoResp.description || 'sendPhoto failed',
+    });
+  }
+
+  const msgResp = await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text: launcher.text,
+    ...(launcher.reply_markup ? { reply_markup: launcher.reply_markup } : {}),
+  });
+  return msgResp.ok ? 'text' : 'failed';
 }
 
 export async function handleTelegramUpdate(
@@ -737,7 +783,7 @@ export async function handleTelegramUpdate(
   }
 
   try {
-    // 2. Callback query: acknowledge and reply only with the Mini App launch button
+    // 2. Callback query: acknowledge and reply only with the FILMPLAYX welcome launcher
     if (update.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat.id;
@@ -748,7 +794,7 @@ export async function handleTelegramUpdate(
         return { status: 'ignored_no_chat' };
       }
 
-      const { user } = await deps.store.upsertUserOnActivity({
+      await deps.store.upsertUserOnActivity({
         telegramUserId: userId,
         chatId,
         firstName: cb.from.first_name,
@@ -757,15 +803,12 @@ export async function handleTelegramUpdate(
         languageCode: cb.from.language_code,
       });
 
-      const launcher = buildMiniAppLauncher(deps.appUrl, user.language);
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        ...launcher,
-      });
+      const launcher = buildMiniAppLauncher(deps.appUrl);
+      await sendWelcomeLauncher(deps, chatId, launcher);
       return { status: 'miniapp_launcher_shown' };
     }
 
-    // 3. Message handling: /start and every other message return only the Mini App launch button
+    // 3. Message handling: /start and every other message send the FILMPLAYX welcome photo + Mini App button
     const msg = update.message;
     if (!msg?.from) return { status: 'ignored_no_sender' };
 
@@ -787,23 +830,14 @@ export async function handleTelegramUpdate(
       referralParam: startParsed.referralParam,
     });
 
-    const lang: BotLang =
-      user.hasSelectedLanguage
-        ? user.language
-        : msg.from.language_code?.toLowerCase().startsWith('ru')
-        ? 'ru'
-        : user.language || 'uz';
+    const launcher = buildMiniAppLauncher(deps.appUrl);
+    const delivery = await sendWelcomeLauncher(deps, chatId, launcher);
 
-    const launcher = buildMiniAppLauncher(deps.appUrl, lang);
-    await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      ...launcher,
-    });
-
-    deps.log('info', startParsed.isStart ? 'bot_start_minimal' : 'bot_message_redirected_to_miniapp', {
+    deps.log('info', startParsed.isStart ? 'bot_start_welcome_sent' : 'bot_message_redirected_to_miniapp', {
       userId,
       isNew,
-      lang,
+      lang: user.language,
+      delivery,
     });
 
     return { status: startParsed.isStart ? 'start_miniapp_shown' : 'redirected_to_miniapp' };
@@ -814,13 +848,8 @@ export async function handleTelegramUpdate(
     });
     const fallbackChatId = update.message?.chat.id || update.callback_query?.message?.chat.id;
     if (fallbackChatId) {
-      const fallbackLauncher = buildMiniAppLauncher(deps.appUrl, 'uz');
-      await deps
-        .telegramCall('sendMessage', {
-          chat_id: fallbackChatId,
-          ...fallbackLauncher,
-        })
-        .catch(() => {});
+      const fallbackLauncher = buildMiniAppLauncher(deps.appUrl);
+      await sendWelcomeLauncher(deps, fallbackChatId, fallbackLauncher).catch(() => {});
     }
     return { status: 'error' };
   }

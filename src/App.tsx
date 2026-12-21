@@ -72,6 +72,7 @@ import {
 } from './components/UserViews';
 import { SubscriptionGate } from './components/SubscriptionGate';
 import { TelegramLaunchScreen } from './components/TelegramLaunchScreen';
+import { FilmplayxLogo } from './components/FilmplayxLogo';
 import { parseTelegramPostUrl } from './lib/types';
 import {
   getTelegramInitData,
@@ -876,9 +877,7 @@ function PlayxApp() {
   if (inMiniApp && miniAppChecking) {
     return (
       <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6">
-        <div className="font-display text-3xl font-bold tracking-wider">
-          PLAYX <span className="text-[#C81E2B]">KINO</span>
-        </div>
+        <FilmplayxLogo size="lg" />
         <p className="mt-3 text-sm text-[#9A9AA6]">
           {lang === 'uz' ? 'Obuna holati tekshirilmoqda...' : 'Проверка подписки...'}
         </p>
@@ -921,8 +920,8 @@ function PlayxApp() {
     return (
       <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6">
         <div className="max-w-sm w-full rounded-2xl bg-[#111115] border border-[#26262F] p-7 text-center">
-          <div className="font-display text-2xl font-bold tracking-wider mb-2">
-            PLAYX <span className="text-[#C81E2B]">KINO</span>
+          <div className="mb-3 flex justify-center">
+            <FilmplayxLogo size="md" />
           </div>
           <h1 className="text-base font-semibold text-[#F5F5F7]">
             {lang === 'uz' ? 'Admin panelga kirish' : 'Вход в админ-панель'}
@@ -960,9 +959,9 @@ function PlayxApp() {
           <button
             type="button"
             onClick={() => setActiveNav('home')}
-            className="font-display text-2xl font-bold tracking-wider text-[#F5F5F7] whitespace-nowrap shrink-0 cursor-pointer"
+            className="whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center"
           >
-            PLAYX <span className="text-[#C81E2B]">KINO</span>
+            <FilmplayxLogo size="md" />
           </button>
 
           <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-[#9A9AA6]">
@@ -1141,7 +1140,7 @@ function PlayxApp() {
             <section className="relative overflow-hidden border-b border-[#26262F]">
               <img
                 src={CINEMA_ARTWORKS.hero}
-                alt="PLAYX KINO Cinema Hall"
+                alt="FILMPLAYX Cinema Hall"
                 className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
               />
               <div className="absolute inset-0 bg-gradient-to-r from-[#08080A] via-[#08080A]/82 to-[#08080A]/45" />
@@ -1820,9 +1819,7 @@ function PlayxApp() {
       <footer className="border-t border-[#26262F] bg-[#0B0B0E] pt-10 pb-24 lg:pb-10">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
           <div>
-            <div className="font-display text-xl font-bold tracking-wider text-[#F5F5F7]">
-              PLAYX <span className="text-[#C81E2B]">KINO</span>
-            </div>
+            <FilmplayxLogo size="sm" />
             <p className="mt-1 text-xs text-[#9A9AA6] max-w-sm">{t.footer.tagline}</p>
           </div>
           <div className="flex flex-wrap items-center gap-5 text-xs text-[#9A9AA6]">

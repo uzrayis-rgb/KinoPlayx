@@ -228,7 +228,7 @@ export const DEFAULT_CATEGORIES: Omit<Category, 'createdAt' | 'updatedAt'>[] = [
 ];
 
 export const DEFAULT_SETTINGS: Omit<SystemSettings, 'updatedAt'> = {
-  siteName: 'PLAYX KINO',
+  siteName: 'FILMPLAYX',
   defaultLanguage: 'uz',
   hideAdsForPremium: true,
   referralRewardDays: 3,

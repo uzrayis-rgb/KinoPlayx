@@ -33,7 +33,7 @@ export class ErrorBoundary extends Component<Props, State> {
         <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex items-center justify-center p-6">
           <div className="max-w-md w-full bg-[#111115] border border-[#26262F] rounded-xl p-8 text-center">
             <h1 className="font-display text-3xl uppercase tracking-wide text-[#F5F5F7]">
-              PLAYX KINO
+              FILMPLAY<span className="text-[#E11D2E]">X</span>
             </h1>
             <p className="mt-4 text-sm text-[#9A9AA6] leading-relaxed">
               {this.state.message}

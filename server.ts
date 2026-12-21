@@ -19,6 +19,7 @@ import {
   isSafeHttpsUrl,
   isSafeTelegramUrl,
   type BotDependencies,
+  type InlineButton,
   type PublicCatalogMovie,
   type PublicCategory,
   type PublicMandatoryChannel,
@@ -266,6 +267,108 @@ async function telegramCall<T = unknown>(
   }
 }
 
+// Resolve welcome banner image from stable public/dist/src locations without bundling JPEG into tsx
+const WELCOME_BANNER_CANDIDATES = [
+  path.resolve(__dirname, 'public', 'filmplayx-welcome-banner.jpg'),
+  path.resolve(__dirname, 'dist', 'filmplayx-welcome-banner.jpg'),
+  path.resolve(__dirname, 'src', 'assets', 'images', 'filmplayx_welcome_banner_1797823304907.jpg'),
+];
+
+let cachedWelcomeBannerFileId: string | null = null;
+let cachedWelcomeBannerBuffer: Buffer | null = null;
+
+function readWelcomeBannerBuffer(): Buffer | null {
+  if (cachedWelcomeBannerBuffer) return cachedWelcomeBannerBuffer;
+  for (const candidate of WELCOME_BANNER_CANDIDATES) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const buf = fs.readFileSync(candidate);
+        if (buf.length > 0) {
+          cachedWelcomeBannerBuffer = buf;
+          return buf;
+        }
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+async function sendWelcomePhoto(
+  chatId: number,
+  caption: string,
+  replyMarkup?: { inline_keyboard: InlineButton[][] }
+): Promise<TelegramCallResult> {
+  if (!TELEGRAM_BOT_TOKEN) {
+    return { ok: false, description: 'TELEGRAM_BOT_TOKEN is not configured on the server.' };
+  }
+
+  // Fast path: reuse cached Telegram file_id (works reliably on Android & iPhone)
+  if (cachedWelcomeBannerFileId) {
+    const cachedResp = await telegramCall('sendPhoto', {
+      chat_id: chatId,
+      photo: cachedWelcomeBannerFileId,
+      caption,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    if (cachedResp.ok) return cachedResp;
+    // Clear stale file_id and fall through to fresh multipart upload
+    cachedWelcomeBannerFileId = null;
+  }
+
+  const bannerBuf = readWelcomeBannerBuffer();
+  if (!bannerBuf) {
+    logBot('error', 'welcome_banner_missing', { candidates: WELCOME_BANNER_CANDIDATES });
+    return { ok: false, description: 'Welcome banner image not found on disk.' };
+  }
+
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('caption', caption);
+  if (replyMarkup) {
+    form.append('reply_markup', JSON.stringify(replyMarkup));
+  }
+  form.append(
+    'photo',
+    new Blob([new Uint8Array(bannerBuf)], { type: 'image/jpeg' }),
+    'filmplayx-welcome-banner.jpg'
+  );
+
+  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`;
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(25_000),
+    });
+    const data = (await resp.json()) as TelegramCallResult<{
+      photo?: Array<{ file_id?: string }>;
+    }>;
+    if (!data.ok) {
+      logBot('warn', 'telegram_api_error', {
+        method: 'sendPhoto',
+        errorCode: data.error_code ?? resp.status,
+        description: data.description || 'Unknown sendPhoto error',
+      });
+      return data;
+    }
+    const sizes = data.result?.photo;
+    const largestFileId = Array.isArray(sizes) ? sizes[sizes.length - 1]?.file_id : undefined;
+    if (largestFileId) {
+      cachedWelcomeBannerFileId = largestFileId;
+      logBot('info', 'welcome_banner_file_id_cached');
+    }
+    return data;
+  } catch (err) {
+    logBot('error', 'telegram_network_error', {
+      method: 'sendPhoto',
+      error: (err as Error).message || 'Network failure',
+    });
+    return { ok: false, description: 'Network error uploading welcome banner.' };
+  }
+}
+
 // Firestore REST parsing helpers with full pagination & clear error logging
 interface FirestoreRestField {
   stringValue?: string;
@@ -449,6 +552,7 @@ const botDeps: BotDependencies = {
     return activeBotUsername;
   },
   telegramCall,
+  sendWelcomePhoto,
   loadMovies: loadPublicMovies,
   loadCategories: loadPublicCategories,
   loadMandatoryChannels,
@@ -459,7 +563,7 @@ const botDeps: BotDependencies = {
 async function configureBotCommands(): Promise<void> {
   await telegramCall('setMyCommands', {
     commands: [
-      { command: 'start', description: 'PLAYX KINO’ni ochish / Открыть PLAYX KINO' },
+      { command: 'start', description: 'FILMPLAYX — Filmlar olamiga kirish' },
     ],
   });
 
@@ -467,7 +571,7 @@ async function configureBotCommands(): Promise<void> {
     const menuResp = await telegramCall('setChatMenuButton', {
       menu_button: {
         type: 'web_app',
-        text: 'PLAYX KINO',
+        text: 'FILMPLAYX',
         web_app: { url: APP_URL },
       },
     });

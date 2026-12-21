@@ -913,7 +913,7 @@ export function AdminDashboard({
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
       <div className="mb-6 pb-4 border-b border-[#26262F] flex flex-wrap items-center justify-between gap-4">
         <div>
-          <p className="text-xs text-[#D4A84F] font-semibold">PLAYX KINO</p>
+          <p className="text-xs text-[#D4A84F] font-semibold">FILMPLAYX</p>
           <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F5F7]">
             {t.admin.title}
           </h1>

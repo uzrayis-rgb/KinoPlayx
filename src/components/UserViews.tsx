@@ -389,7 +389,7 @@ export function PremiumView({
   return (
     <section className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
       <div className="max-w-2xl">
-        <p className="text-xs font-semibold tracking-wider text-[#D4A84F]">PLAYX KINO</p>
+        <p className="text-xs font-semibold tracking-wider text-[#D4A84F]">FILMPLAYX</p>
         <h1 className="mt-2 font-display text-4xl sm:text-5xl font-bold text-[#F5F5F7]">
           {t.premium.title}
         </h1>

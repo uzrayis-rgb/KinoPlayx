@@ -5,6 +5,7 @@ import {
   openTelegramLinkSafe,
   type MissingMandatoryChannel,
 } from '../lib/telegramWebApp';
+import { FilmplayxLogo } from './FilmplayxLogo';
 
 interface SubscriptionGateProps {
   lang: AppLanguage;
@@ -34,9 +35,7 @@ export function SubscriptionGate({
       <div className="max-w-md w-full mx-auto">
         {/* Top bar inside gate */}
         <div className="flex items-center justify-between mb-10">
-          <div className="font-display text-2xl font-bold tracking-wider text-[#F5F5F7]">
-            PLAYX <span className="text-[#C81E2B]">KINO</span>
-          </div>
+          <FilmplayxLogo size="md" />
           <div className="inline-flex items-center border border-[#26262F] rounded-lg overflow-hidden text-xs font-semibold">
             <button
               type="button"
@@ -73,8 +72,8 @@ export function SubscriptionGate({
               <span className="text-[#F5F5F7] font-medium">{userName}, </span>
             ) : null}
             {isUz
-              ? "PLAYX KINO Mini App katalogini ochish uchun quyidagi rasmiy kanallarga a'zo bo'ling. Obuna serverda avtomatik tekshiriladi."
-              : 'Чтобы открыть каталог PLAYX KINO Mini App, подпишитесь на все обязательные каналы. Проверка выполняется на сервере.'}
+              ? "FILMPLAYX Mini App katalogini ochish uchun quyidagi rasmiy kanallarga a'zo bo'ling. Obuna serverda avtomatik tekshiriladi."
+              : 'Чтобы открыть каталог FILMPLAYX Mini App, подпишитесь на все обязательные каналы. Проверка выполняется на сервере.'}
           </p>
 
           {/* Missing channels list */}
@@ -157,9 +156,7 @@ export function SubscriptionGate({
       </div>
 
       <p className="text-center text-xs text-[#9A9AA6] mt-8">
-        {isUz
-          ? '© 2026 PLAYX KINO · Telegram Mini App'
-          : '© 2026 PLAYX KINO · Telegram Mini App'}
+        © 2026 FILMPLAYX · Telegram Mini App
       </p>
     </div>
   );

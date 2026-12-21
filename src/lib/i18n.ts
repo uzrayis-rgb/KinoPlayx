@@ -209,7 +209,7 @@ export interface Translations {
 
 export const TRANSLATIONS: Record<AppLanguage, Translations> = {
   uz: {
-    brand: 'PLAYX KINO',
+    brand: 'FILMPLAYX',
     nav: {
       home: 'Bosh sahifa',
       movies: 'Filmlar',
@@ -321,7 +321,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       noData: 'Bu boʻlimda hali yetarli maʼlumot yoʻq.',
     },
     premium: {
-      title: 'PLAYX KINO Premium',
+      title: 'FILMPLAYX Premium',
       subtitle: 'Reklamasiz tajriba, eksklyuziv kategoriyalar va kengaytirilgan saralanganlar limiti.',
       activeUntil: 'Premium amal qilish muddati',
       noPlans: 'Hozircha faol Premium tariflari qoʻshilmagan.',
@@ -388,7 +388,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     admin: {
       title: 'Boshqaruv paneli',
       accessDeniedTitle: 'Kirish taqiqlangan',
-      accessDeniedBody: 'Bu boʻlim faqat tasdiqlangan PLAYX KINO administratorlari uchun ochiq.',
+      accessDeniedBody: 'Bu boʻlim faqat tasdiqlangan FILMPLAYX administratorlari uchun ochiq.',
       tabs: {
         overview: 'Umumiy',
         movies: 'Filmlar',
@@ -411,11 +411,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     },
     footer: {
       tagline: 'Telegram kanali orqali filmlarni tezkor qidirish va tomosha qilish platformasi.',
-      copyright: '© 2026 PLAYX KINO. Barcha huquqlar himoyalangan.',
+      copyright: '© 2026 FILMPLAYX. Barcha huquqlar himoyalangan.',
     },
   },
   ru: {
-    brand: 'PLAYX KINO',
+    brand: 'FILMPLAYX',
     nav: {
       home: 'Главная',
       movies: 'Фильмы',
@@ -527,7 +527,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       noData: 'В этом разделе пока недостаточно данных.',
     },
     premium: {
-      title: 'PLAYX KINO Premium',
+      title: 'FILMPLAYX Premium',
       subtitle: 'Просмотр каталога без рекламы, эксклюзивные категории и расширенный лимит избранного.',
       activeUntil: 'Premium активен до',
       noPlans: 'Активные тарифы Premium пока не добавлены.',
@@ -594,7 +594,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     admin: {
       title: 'Панель администратора',
       accessDeniedTitle: 'Доступ ограничен',
-      accessDeniedBody: 'Этот раздел доступен только подтверждённым администраторам PLAYX KINO.',
+      accessDeniedBody: 'Этот раздел доступен только подтверждённым администраторам FILMPLAYX.',
       tabs: {
         overview: 'Обзор',
         movies: 'Фильмы',
@@ -617,7 +617,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     },
     footer: {
       tagline: 'Платформа для быстрого поиска и просмотра фильмов через Telegram-канал.',
-      copyright: '© 2026 PLAYX KINO. Все права защищены.',
+      copyright: '© 2026 FILMPLAYX. Все права защищены.',
     },
   },
 };
