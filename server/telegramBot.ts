@@ -1,4 +1,11 @@
 import type { BotLang, BotStore, BotUserRecord } from './botStore.ts';
+import {
+  ADMIN_DENIED_TEXT,
+  handleAdminCallback,
+  handleAdminWizardMessage,
+  sendAdminHome,
+  type BotAdminDeps,
+} from './botAdmin.ts';
 
 export interface PublicCatalogMovie {
   id: string;
@@ -12,6 +19,8 @@ export interface PublicCatalogMovie {
   language: string;
   categoryIds: string[];
   telegramPostUrl: string;
+  telegramVideoFileId?: string;
+  deliveryMode?: 'channel_post' | 'bot_video';
   averageRating: number;
   viewsCount: number;
 }
@@ -61,6 +70,10 @@ export interface TelegramUpdate {
       language_code?: string;
     };
     text?: string;
+    caption?: string;
+    photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
+    video?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number; duration?: number };
+    document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   };
   callback_query?: {
     id: string;
@@ -106,7 +119,8 @@ export interface BotDependencies {
   store: BotStore;
   appUrl: string;
   botUsername: string;
-  isAdminUser?: (telegramUserId: number) => boolean;
+  isAdminUser?: (telegramUserId: number) => boolean | Promise<boolean>;
+  adminDeps?: BotAdminDeps;
   telegramCall: <T = unknown>(method: string, body?: Record<string, unknown>) => Promise<TelegramCallResult<T>>;
   sendWelcomePhoto?: (
     chatId: number,
@@ -783,7 +797,7 @@ export const FILMPLAYX_WELCOME_CAPTION_UZ = [
 
 export const FILMPLAYX_LAUNCH_BUTTON_UZ = '🎬 FILMLAR OLAMIGA KIRISH';
 export const FILMPLAYX_ADMIN_BUTTON_UZ = '🔐 Admin panel';
-export const FILMPLAYX_ADMIN_DENIED_UZ = '⛔ Sizda administrator huquqi yo‘q.';
+export const FILMPLAYX_ADMIN_DENIED_UZ = ADMIN_DENIED_TEXT;
 
 export function isAdminCommand(text: string): boolean {
   return /^\/admin(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test((text || '').trim());
@@ -802,7 +816,7 @@ export function buildAdminPanelUrl(appUrl: string): string {
 
 function buildMiniAppLauncher(
   appUrl: string,
-  options?: { isAdmin?: boolean; allowWebApp?: boolean }
+  options?: { allowWebApp?: boolean }
 ): {
   text: string;
   reply_markup?: { inline_keyboard: InlineButton[][] };
@@ -824,116 +838,43 @@ function buildMiniAppLauncher(
     };
   }
 
-  const rows: InlineButton[][] = [
-    [
-      {
-        text: FILMPLAYX_LAUNCH_BUTTON_UZ,
-        web_app: { url: appUrl },
-      },
-    ],
-  ];
-
-  if (options?.isAdmin) {
-    const adminUrl = buildAdminPanelUrl(appUrl);
-    if (adminUrl) {
-      rows.push([
-        {
-          text: FILMPLAYX_ADMIN_BUTTON_UZ,
-          web_app: { url: adminUrl },
-        },
-      ]);
-    }
-  }
-
   return {
     text: FILMPLAYX_WELCOME_CAPTION_UZ,
-    reply_markup: {
-      inline_keyboard: rows,
-    },
-  };
-}
-
-async function sendAdminLauncher(
-  deps: BotDependencies,
-  chatId: number,
-  userId: number,
-  chatType?: string
-): Promise<'sent' | 'denied' | 'group_redirect' | 'missing_url' | 'failed'> {
-  const isAdmin = Boolean(deps.isAdminUser?.(userId));
-  if (!isAdmin) {
-    const resp = await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text: FILMPLAYX_ADMIN_DENIED_UZ,
-    });
-    deps.log('warn', 'bot_admin_denied', { userId, chatType: chatType || 'private', ok: resp.ok });
-    return resp.ok ? 'denied' : 'failed';
-  }
-
-  const isPrivate = !chatType || chatType === 'private';
-  if (!isPrivate) {
-    const cleanBot = (deps.botUsername || '').replace(/^@/, '').trim();
-    const deepLink = cleanBot ? `https://t.me/${cleanBot}?start=admin` : '';
-    const resp = await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text: [
-        '🔐 Admin panel xavfsizlik sababli faqat bot bilan shaxsiy chatda ochiladi.',
-        '',
-        'Botga shaxsiy xabarda /admin buyrug‘ini yuboring.',
-      ].join('\n'),
-      ...(deepLink
-        ? {
-            reply_markup: {
-              inline_keyboard: [[{ text: FILMPLAYX_ADMIN_BUTTON_UZ, url: deepLink }]],
-            },
-          }
-        : {}),
-    });
-    deps.log('info', 'bot_admin_group_redirect', { userId, chatType, ok: resp.ok });
-    return resp.ok ? 'group_redirect' : 'failed';
-  }
-
-  const adminUrl = buildAdminPanelUrl(deps.appUrl);
-  if (!adminUrl) {
-    const resp = await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text: [
-        '🔐 FILMPLAYX — Admin panel',
-        '',
-        'Admin panel tugmasi ishlashi uchun serverda HTTPS APP_URL sozlanishi kerak.',
-      ].join('\n'),
-    });
-    deps.log('warn', 'bot_admin_missing_app_url', { userId, ok: resp.ok });
-    return resp.ok ? 'missing_url' : 'failed';
-  }
-
-  const resp = await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: [
-      '🔐 FILMPLAYX — Admin panel',
-      '',
-      `Administrator tasdiqlandi (ID: ${userId}).`,
-      'Filmlar, kategoriyalar, posterlar va majburiy kanallarni boshqarish uchun quyidagi tugmani bosing:',
-    ].join('\n'),
     reply_markup: {
       inline_keyboard: [
         [
           {
-            text: FILMPLAYX_ADMIN_BUTTON_UZ,
-            web_app: { url: adminUrl },
-          },
-        ],
-        [
-          {
             text: FILMPLAYX_LAUNCH_BUTTON_UZ,
-            web_app: { url: deps.appUrl },
+            web_app: { url: appUrl },
           },
         ],
       ],
     },
-  });
+  };
+}
 
-  deps.log('info', 'bot_admin_panel_sent', { userId, ok: resp.ok, error: resp.ok ? undefined : resp.description });
-  return resp.ok ? 'sent' : 'failed';
+async function sendAdminChatFallback(
+  deps: BotDependencies,
+  chatId: number,
+  userId: number,
+  chatType?: string
+): Promise<'sent' | 'denied' | 'group_redirect'> {
+  if (deps.adminDeps) {
+    return sendAdminHome(deps.adminDeps, chatId, userId, chatType);
+  }
+  const isAdmin = Boolean(await deps.isAdminUser?.(userId));
+  if (!isAdmin) {
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      text: FILMPLAYX_ADMIN_DENIED_UZ,
+    });
+    return 'denied';
+  }
+  await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text: '🔐 FILMPLAYX — Admin panel ishga tushmoqda.',
+  });
+  return 'sent';
 }
 
 async function sendWelcomeLauncher(
@@ -1021,12 +962,16 @@ export async function handleTelegramUpdate(
       return { status: 'chat_member_processed' };
     }
 
-    // 4. Callback query: handle admin check or reply with welcome launcher
+    // 4. Callback query: handle full Telegram Bot Admin Panel callbacks (adm:*) or welcome launcher
     if (update.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat.id;
       const userId = cb.from.id;
       const cbData = (cb.data || '').trim();
+
+      if (cbData.startsWith('adm:') && deps.adminDeps) {
+        return handleAdminCallback(deps.adminDeps, cb);
+      }
 
       await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
       if (!chatId) {
@@ -1043,17 +988,16 @@ export async function handleTelegramUpdate(
       });
 
       if (cbData === 'open_admin') {
-        const adminResult = await sendAdminLauncher(deps, chatId, userId, 'private');
+        const adminResult = await sendAdminChatFallback(deps, chatId, userId, 'private');
         return { status: adminResult === 'denied' ? 'admin_denied' : 'admin_panel_shown' };
       }
 
-      const isAdmin = Boolean(deps.isAdminUser?.(userId));
-      const launcher = buildMiniAppLauncher(deps.appUrl, { isAdmin, allowWebApp: true });
+      const launcher = buildMiniAppLauncher(deps.appUrl, { allowWebApp: true });
       await sendWelcomeLauncher(deps, chatId, launcher);
       return { status: 'miniapp_launcher_shown' };
     }
 
-    // 5. Message handling: verify /admin strictly on backend; /start and others send welcome launcher
+    // 5. Message handling: /admin opens Bot Admin Panel; active wizard intercepts admin input; /start shows welcome launcher
     const msg = update.message;
     if (!msg?.from) return { status: 'ignored_no_sender' };
 
@@ -1081,18 +1025,27 @@ export async function handleTelegramUpdate(
     });
 
     if (isAdminCmd) {
-      const adminResult = await sendAdminLauncher(deps, chatId, userId, chatType);
+      const adminResult = await sendAdminChatFallback(deps, chatId, userId, chatType);
       return { status: adminResult === 'denied' ? 'admin_denied' : 'admin_panel_shown' };
     }
 
-    const isAdmin = Boolean(deps.isAdminUser?.(userId));
-    if (isStartAdminLink && isAdmin) {
-      await sendAdminLauncher(deps, chatId, userId, chatType);
-      return { status: 'admin_panel_shown' };
+    if (isStartAdminLink) {
+      const isAllowed = Boolean(await deps.isAdminUser?.(userId));
+      if (isAllowed) {
+        await sendAdminChatFallback(deps, chatId, userId, chatType);
+        return { status: 'admin_panel_shown' };
+      }
+    }
+
+    // If an admin is currently inside a step-by-step bot wizard (and not typing /start), route message there
+    if (deps.adminDeps && !startParsed.isStart) {
+      const wizard = await handleAdminWizardMessage(deps.adminDeps, msg);
+      if (wizard.handled) {
+        return { status: wizard.status || 'admin_wizard_handled' };
+      }
     }
 
     const launcher = buildMiniAppLauncher(deps.appUrl, {
-      isAdmin: isAdmin && isPrivate,
       allowWebApp: isPrivate,
     });
     const delivery = await sendWelcomeLauncher(deps, chatId, launcher);
@@ -1101,7 +1054,6 @@ export async function handleTelegramUpdate(
       userId,
       isNew,
       lang: user.language,
-      isAdmin,
       chatType: chatType || 'private',
       delivery,
     });
@@ -1114,10 +1066,8 @@ export async function handleTelegramUpdate(
     });
     const fallbackChatId = update.message?.chat.id || update.callback_query?.message?.chat.id;
     if (fallbackChatId) {
-      const fallbackUserId = update.message?.from?.id || update.callback_query?.from.id || 0;
       const fallbackIsPrivate = !update.message?.chat.type || update.message.chat.type === 'private';
       const fallbackLauncher = buildMiniAppLauncher(deps.appUrl, {
-        isAdmin: Boolean(fallbackUserId && deps.isAdminUser?.(fallbackUserId)) && fallbackIsPrivate,
         allowWebApp: fallbackIsPrivate,
       });
       await sendWelcomeLauncher(deps, fallbackChatId, fallbackLauncher).catch(() => {});

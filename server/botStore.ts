@@ -48,10 +48,31 @@ export interface PendingJoinRequestRecord {
   requestedAt: string;
 }
 
+export interface BotAdminRecord {
+  telegramId: string;
+  addedBy: number;
+  addedAt: string;
+}
+
+export interface AdminSessionRecord {
+  flow:
+    | 'add_movie'
+    | 'edit_movie'
+    | 'add_channel'
+    | 'edit_channel'
+    | 'add_admin'
+    | 'broadcast';
+  step: string;
+  data: Record<string, unknown>;
+  updatedAt: string;
+}
+
 interface PersistedState {
   users: Record<string, BotUserRecord>;
   processedUpdateIds: number[];
   pendingJoinRequests?: Record<string, PendingJoinRequestRecord>;
+  botAdmins?: Record<string, BotAdminRecord>;
+  adminSessions?: Record<string, AdminSessionRecord>;
 }
 
 const MAX_PROCESSED_IDS = 2000;
@@ -91,6 +112,14 @@ export class BotStore {
           pendingJoinRequests:
             parsed.pendingJoinRequests && typeof parsed.pendingJoinRequests === 'object'
               ? parsed.pendingJoinRequests
+              : {},
+          botAdmins:
+            parsed.botAdmins && typeof parsed.botAdmins === 'object'
+              ? parsed.botAdmins
+              : {},
+          adminSessions:
+            parsed.adminSessions && typeof parsed.adminSessions === 'object'
+              ? parsed.adminSessions
               : {},
         };
         for (const id of this.state.processedUpdateIds) {
@@ -545,5 +574,140 @@ export class BotStore {
       premiumUsers,
       activeToday,
     };
+  }
+
+  // ================== PERSISTENT BOT ADMINS ==================
+  public async isStoredBotAdmin(telegramUserId: number): Promise<boolean> {
+    const key = String(telegramUserId);
+    if (this.state.botAdmins && this.state.botAdmins[key]) {
+      return true;
+    }
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore.collection('telegram_bot_admins').doc(key).get();
+        if (snap.exists) {
+          if (!this.state.botAdmins) this.state.botAdmins = {};
+          this.state.botAdmins[key] = snap.data() as BotAdminRecord;
+          return true;
+        }
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore isStoredBotAdmin error:', (err as Error).message);
+      }
+    }
+    return false;
+  }
+
+  public async listBotAdmins(): Promise<BotAdminRecord[]> {
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore.collection('telegram_bot_admins').get();
+        const records = snap.docs.map((d) => d.data() as BotAdminRecord);
+        const map: Record<string, BotAdminRecord> = {};
+        for (const r of records) map[r.telegramId] = r;
+        this.state.botAdmins = map;
+        return records.sort((a, b) => a.addedAt.localeCompare(b.addedAt));
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore listBotAdmins error:', (err as Error).message);
+      }
+    }
+    return Object.values(this.state.botAdmins || {}).sort((a, b) => a.addedAt.localeCompare(b.addedAt));
+  }
+
+  public async addBotAdmin(telegramUserId: number, addedBy: number): Promise<BotAdminRecord> {
+    const key = String(telegramUserId);
+    const record: BotAdminRecord = {
+      telegramId: key,
+      addedBy,
+      addedAt: new Date().toISOString(),
+    };
+    if (!this.state.botAdmins) this.state.botAdmins = {};
+    this.state.botAdmins[key] = record;
+    await this.persistDisk();
+    if (this.firestore) {
+      try {
+        await this.firestore.collection('telegram_bot_admins').doc(key).set(record);
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore addBotAdmin error:', (err as Error).message);
+      }
+    }
+    return record;
+  }
+
+  public async removeBotAdmin(telegramUserId: number): Promise<boolean> {
+    const key = String(telegramUserId);
+    let existed = false;
+    if (this.state.botAdmins && this.state.botAdmins[key]) {
+      delete this.state.botAdmins[key];
+      existed = true;
+      await this.persistDisk();
+    }
+    if (this.firestore) {
+      try {
+        const ref = this.firestore.collection('telegram_bot_admins').doc(key);
+        const snap = await ref.get();
+        if (snap.exists) {
+          await ref.delete();
+          existed = true;
+        }
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore removeBotAdmin error:', (err as Error).message);
+      }
+    }
+    return existed;
+  }
+
+  // ================== PERSISTENT ADMIN WIZARD SESSIONS ==================
+  public async getAdminSession(telegramUserId: number): Promise<AdminSessionRecord | null> {
+    const key = String(telegramUserId);
+    if (this.state.adminSessions && this.state.adminSessions[key]) {
+      return this.state.adminSessions[key];
+    }
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore.collection('telegram_admin_sessions').doc(key).get();
+        if (snap.exists) {
+          const data = snap.data() as AdminSessionRecord;
+          if (!this.state.adminSessions) this.state.adminSessions = {};
+          this.state.adminSessions[key] = data;
+          return data;
+        }
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore getAdminSession error:', (err as Error).message);
+      }
+    }
+    return null;
+  }
+
+  public async setAdminSession(telegramUserId: number, session: AdminSessionRecord): Promise<void> {
+    const key = String(telegramUserId);
+    const stamped: AdminSessionRecord = {
+      ...session,
+      updatedAt: new Date().toISOString(),
+    };
+    if (!this.state.adminSessions) this.state.adminSessions = {};
+    this.state.adminSessions[key] = stamped;
+    await this.persistDisk();
+    if (this.firestore) {
+      try {
+        await this.firestore.collection('telegram_admin_sessions').doc(key).set(stamped);
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore setAdminSession error:', (err as Error).message);
+      }
+    }
+  }
+
+  public async clearAdminSession(telegramUserId: number): Promise<void> {
+    const key = String(telegramUserId);
+    if (this.state.adminSessions && this.state.adminSessions[key]) {
+      delete this.state.adminSessions[key];
+      await this.persistDisk();
+    }
+    if (this.firestore) {
+      try {
+        await this.firestore.collection('telegram_admin_sessions').doc(key).delete();
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore clearAdminSession error:', (err as Error).message);
+      }
+    }
   }
 }

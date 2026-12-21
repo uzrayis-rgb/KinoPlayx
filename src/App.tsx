@@ -74,7 +74,6 @@ import { SubscriptionGate } from './components/SubscriptionGate';
 import { TelegramLaunchScreen } from './components/TelegramLaunchScreen';
 import { FilmplayxLogo } from './components/FilmplayxLogo';
 import { MiniAppCatalog } from './components/MiniAppCatalog';
-import { TelegramAdminPanel } from './components/TelegramAdminPanel';
 import { parseTelegramPostUrl } from './lib/types';
 import {
   getTelegramInitData,
@@ -262,6 +261,7 @@ function PlayxApp() {
         });
         const data = (await resp.json()) as {
           ok?: boolean;
+          mode?: 'bot_video' | 'channel_post';
           url?: string;
           error?: string;
           hasPendingRequest?: boolean;
@@ -294,6 +294,13 @@ function PlayxApp() {
         setMiniAppAllowed(true);
         setMiniAppMissingChannels([]);
         setMiniAppHasPendingRequest(false);
+        if (data.mode === 'bot_video') {
+          notify(
+            lang === 'uz'
+              ? '🎬 Film Telegram bot chatiga yuborildi!'
+              : '🎬 Фильм отправлен в чат бота!'
+          );
+        }
         openTelegramLinkSafe(data.url);
       } catch {
         hapticNotify('error');
@@ -325,6 +332,7 @@ function PlayxApp() {
         });
         const data = (await resp.json()) as {
           ok?: boolean;
+          mode?: 'bot_video' | 'channel_post';
           url?: string;
           error?: string;
           hasPendingRequest?: boolean;
@@ -353,7 +361,15 @@ function PlayxApp() {
           setMiniAppMissingChannels([]);
           setMiniAppHasPendingRequest(false);
           setPendingWatchMovie(null);
-          notify(lang === 'uz' ? 'Obuna tasdiqlandi! Film ochilmoqda...' : 'Подписка подтверждена!');
+          notify(
+            data.mode === 'bot_video'
+              ? lang === 'uz'
+                ? '🎬 Film Telegram bot chatiga yuborildi!'
+                : '🎬 Фильм отправлен в чат бота!'
+              : lang === 'uz'
+              ? 'Obuna tasdiqlandi! Film ochilmoqda...'
+              : 'Подписка подтверждена!'
+          );
           openTelegramLinkSafe(data.url);
           return;
         }
@@ -1046,55 +1062,6 @@ function PlayxApp() {
     );
   }
 
-  if (inMiniApp && adminMode) {
-    if (!miniAppUser?.isAdmin) {
-      return (
-        <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6 text-center">
-          <div className="max-w-sm w-full rounded-2xl bg-[#111115] border border-[#C81E2B]/50 p-7">
-            <div className="mb-4 flex justify-center">
-              <FilmplayxLogo size="md" />
-            </div>
-            <p className="text-base font-semibold text-[#FECACA]">
-              ⛔ Sizda administrator huquqi yo‘q.
-            </p>
-            <button
-              type="button"
-              onClick={() => setAdminMode(false)}
-              className="mt-6 w-full min-h-[44px] px-5 py-2.5 bg-[#C81E2B] hover:bg-[#A81622] text-white text-sm font-semibold rounded-xl cursor-pointer"
-            >
-              {lang === 'uz' ? 'Katalogga qaytish' : 'Вернуться в каталог'}
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <>
-        <TelegramAdminPanel
-          lang={lang}
-          onBack={() => {
-            setAdminMode(false);
-            void loadProtectedMiniAppCatalog();
-          }}
-          onNotify={notify}
-        />
-        {toast ? (
-          <div
-            role="status"
-            className={`fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 rounded-xl px-4 py-3 text-sm font-medium border shadow-2xl ${
-              toast.isError
-                ? 'bg-[#2A1014] border-[#C81E2B]/60 text-[#FECACA]'
-                : 'bg-[#18181F] border-[#32323E] text-[#F5F5F7]'
-            }`}
-          >
-            {toast.msg}
-          </div>
-        ) : null}
-      </>
-    );
-  }
-
   if (inMiniApp) {
     return (
       <>
@@ -1104,8 +1071,6 @@ function PlayxApp() {
           categories={categories}
           loading={loadingCatalog}
           checkingWatchMovieId={checkingWatchMovieId}
-          isAdmin={Boolean(miniAppUser?.isAdmin)}
-          onOpenAdmin={() => setAdminMode(true)}
           onChangeLang={handleChangeLang}
           onWatchMovie={(movie) => void handleMiniAppWatch(movie)}
         />

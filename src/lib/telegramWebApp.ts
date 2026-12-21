@@ -57,7 +57,6 @@ export interface MiniAppSessionUser {
   referralCount: number;
   isVerifiedMember: boolean;
   isPremium: boolean;
-  isAdmin?: boolean;
   premiumUntil: string;
   joinedAt: string;
 }
