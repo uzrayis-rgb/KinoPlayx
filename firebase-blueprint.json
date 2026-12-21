@@ -1,0 +1,354 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized administrator marker document keyed by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile with language preference, referral metadata, and premium status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "username": { "type": "string", "maxLength": 64 },
+        "telegramId": { "type": "string", "maxLength": 64 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "enum": ["uz", "ru"] },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "isPremium": { "type": "boolean" },
+        "premiumUntil": { "type": "string", "maxLength": 40 },
+        "referralCode": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "referredBy": { "type": "string", "maxLength": 128 },
+        "referralCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "language", "role", "isPremium", "referralCode", "referralCount", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Movie genre or regional category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "nameUz": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameRu": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "isPremiumOnly": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "nameUz", "nameRu", "isPremiumOnly", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Movie": {
+      "title": "Movie",
+      "description": "Movie metadata linked to an external Telegram channel post (no video files stored).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "titleUz": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "titleRu": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "titleLowerUz": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "titleLowerRu": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "descriptionUz": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "descriptionRu": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "releaseYear": { "type": "number" },
+        "categoryIds": { "type": "array" },
+        "durationMinutes": { "type": "number" },
+        "language": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "posterUrl": { "type": "string", "maxLength": 600 },
+        "telegramChannelId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "telegramMessageId": { "type": "number" },
+        "telegramPostUrl": { "type": "string", "minLength": 12, "maxLength": 300 },
+        "isFeatured": { "type": "boolean" },
+        "isPremiumOnly": { "type": "boolean" },
+        "viewsCount": { "type": "number" },
+        "telegramOpensCount": { "type": "number" },
+        "searchHitsCount": { "type": "number" },
+        "ratingSum": { "type": "number" },
+        "ratingCount": { "type": "number" },
+        "averageRating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "code", "titleUz", "titleRu", "titleLowerUz", "titleLowerRu",
+        "descriptionUz", "descriptionRu", "releaseYear", "categoryIds",
+        "durationMinutes", "language", "posterUrl", "telegramChannelId",
+        "telegramMessageId", "telegramPostUrl", "isFeatured", "isPremiumOnly",
+        "viewsCount", "telegramOpensCount", "searchHitsCount", "ratingSum",
+        "ratingCount", "averageRating", "createdAt", "updatedAt"
+      ]
+    },
+    "Favorite": {
+      "title": "Favorite",
+      "description": "User saved favorite movie reference.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "movieId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "movieId", "createdAt"]
+    },
+    "Rating": {
+      "title": "Rating",
+      "description": "Single 1-5 star user rating per movie.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "movieId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stars": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "movieId", "stars", "createdAt", "updatedAt"]
+    },
+    "MandatoryChannel": {
+      "title": "MandatoryChannel",
+      "description": "Required Telegram channel users must join before unlocking bot features.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "channelId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 100 },
+        "inviteUrl": { "type": "string", "minLength": 12, "maxLength": 300 },
+        "isEnabled": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "channelId", "inviteUrl", "isEnabled", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Referral": {
+      "title": "Referral",
+      "description": "Verified referral record preventing self-referrals and duplicate rewards.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referredUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "rewardGranted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "referrerUid", "referredUid", "referralCode", "rewardGranted", "createdAt"]
+    },
+    "PremiumPlan": {
+      "title": "PremiumPlan",
+      "description": "Premium membership pricing tier configured by administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nameUz": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "nameRu": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "descriptionUz": { "type": "string", "maxLength": 600 },
+        "descriptionRu": { "type": "string", "maxLength": 600 },
+        "priceUzs": { "type": "number" },
+        "durationDays": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nameUz", "nameRu", "priceUzs", "durationDays", "isActive", "createdAt", "updatedAt"]
+    },
+    "PremiumSubscription": {
+      "title": "PremiumSubscription",
+      "description": "Active, expired, or canceled user premium membership.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "planId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["active", "expired", "canceled"] },
+        "startsAt": { "type": "string", "maxLength": 40 },
+        "endsAt": { "type": "string", "maxLength": 40 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "planId", "status", "startsAt", "endsAt", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment request requiring explicit admin verification before activating premium.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "planId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amountUzs": { "type": "number" },
+        "method": { "type": "string", "maxLength": 60 },
+        "referenceNote": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "verified", "rejected"] },
+        "verifiedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "planId", "amountUzs", "method", "status", "createdAt", "updatedAt"]
+    },
+    "Advertisement": {
+      "title": "Advertisement",
+      "description": "Promotional banner with impression/click counters and date scheduling.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "titleUz": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "titleRu": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "bodyUz": { "type": "string", "maxLength": 500 },
+        "bodyRu": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 600 },
+        "buttonLabelUz": { "type": "string", "maxLength": 60 },
+        "buttonLabelRu": { "type": "string", "maxLength": 60 },
+        "targetUrl": { "type": "string", "maxLength": 400 },
+        "startsAt": { "type": "string", "maxLength": 40 },
+        "endsAt": { "type": "string", "maxLength": 40 },
+        "isEnabled": { "type": "boolean" },
+        "impressionsCount": { "type": "number" },
+        "clicksCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "titleUz", "titleRu", "isEnabled", "impressionsCount", "clicksCount", "createdAt", "updatedAt"]
+    },
+    "SearchHistory": {
+      "title": "SearchHistory",
+      "description": "User search query history entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "query": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "searchType": { "type": "string", "enum": ["title", "code"] },
+        "matchedMovieId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "query", "searchType", "createdAt"]
+    },
+    "MovieStatisticEvent": {
+      "title": "MovieStatisticEvent",
+      "description": "Time-stamped engagement record used for weekly/monthly rankings and analytics.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "enum": ["view", "telegram_open", "search"] },
+        "movieId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventType", "movieId", "createdAt"]
+    },
+    "BroadcastHistory": {
+      "title": "BroadcastHistory",
+      "description": "Log of Telegram bot broadcast messages sent by administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "messageText": { "type": "string", "minLength": 1, "maxLength": 3500 },
+        "targetAudience": { "type": "string", "enum": ["all", "premium", "uz", "ru"] },
+        "sentCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "messageText", "targetAudience", "sentCount", "failedCount", "createdBy", "createdAt"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Platform configuration shared with catalog clients and admin console.",
+      "type": "object",
+      "properties": {
+        "siteName": { "type": "string", "maxLength": 80 },
+        "defaultLanguage": { "type": "string", "enum": ["uz", "ru"] },
+        "hideAdsForPremium": { "type": "boolean" },
+        "referralRewardDays": { "type": "number" },
+        "freeFavoritesLimit": { "type": "number" },
+        "premiumFavoritesLimit": { "type": "number" },
+        "botUsername": { "type": "string", "maxLength": 80 },
+        "primaryMovieChannelUrl": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["siteName", "defaultLanguage", "hideAdsForPremium", "referralRewardDays", "freeFavoritesLimit", "premiumFavoritesLimit", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin UID documents checked by Firestore security rules."
+    },
+    "/profiles/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User account profiles isolated per user (PII restricted to owner and admin)."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Public movie categories managed by admins."
+    },
+    "/movies/{movieId}": {
+      "schema": { "$ref": "#/entities/Movie" },
+      "description": "Public movie catalog metadata referencing Telegram channel post URLs."
+    },
+    "/favorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/Favorite" },
+      "description": "Per-user saved movies with deterministic UID_movieId key."
+    },
+    "/ratings/{ratingId}": {
+      "schema": { "$ref": "#/entities/Rating" },
+      "description": "Per-user 1-5 star ratings with deterministic UID_movieId key."
+    },
+    "/mandatory_channels/{channelId}": {
+      "schema": { "$ref": "#/entities/MandatoryChannel" },
+      "description": "Mandatory Telegram subscription channels enforced by the bot."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/Referral" },
+      "description": "Referral attribution history."
+    },
+    "/premium_plans/{planId}": {
+      "schema": { "$ref": "#/entities/PremiumPlan" },
+      "description": "Available premium membership plans."
+    },
+    "/premium_subscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/PremiumSubscription" },
+      "description": "User premium subscriptions managed by admins."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Manual payment submissions pending admin verification."
+    },
+    "/advertisements/{adId}": {
+      "schema": { "$ref": "#/entities/Advertisement" },
+      "description": "Promotional banners with scheduling and impression/click counts."
+    },
+    "/search_history/{entryId}": {
+      "schema": { "$ref": "#/entities/SearchHistory" },
+      "description": "Private user search history entries."
+    },
+    "/movie_statistics/{eventId}": {
+      "schema": { "$ref": "#/entities/MovieStatisticEvent" },
+      "description": "Engagement event log used for Weekly/Monthly Top 10 and analytics."
+    },
+    "/broadcast_history/{broadcastId}": {
+      "schema": { "$ref": "#/entities/BroadcastHistory" },
+      "description": "Admin Telegram broadcast audit log."
+    },
+    "/admin_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Global platform settings (publicly readable config doc, admin-only writes)."
+    }
+  }
+}

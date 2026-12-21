@@ -1,0 +1,6 @@
+{
+  "name": "PLAYX KINO",
+  "description": "Premium bilingual (Uzbek & Russian) Telegram movie catalog platform with bot integration, mandatory channel subscription, ratings, favorites, premium plans, referrals, and admin dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,509 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email_verified == true && request.auth.token.email == 'uzrayis@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isTelegramUrl(url) {
+      return url is string && url.size() >= 12 && url.size() <= 300 &&
+        url.matches('^https://(t\\.me|telegram\\.me)/[a-zA-Z0-9_/+\\-]+$');
+    }
+
+    function isSafeHttpUrl(url) {
+      return url is string && url.size() <= 600 && (
+        url.size() == 0 ||
+        url.matches('^https://.*') ||
+        url.matches('^/src/assets/.*')
+      );
+    }
+
+    // Entity validators
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() <= 200 &&
+        data.grantedAt is string && data.grantedAt.size() <= 40;
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'language', 'role', 'isPremium', 'referralCode', 'referralCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'username', 'telegramId', 'photoUrl',
+          'language', 'role', 'isPremium', 'premiumUntil', 'referralCode',
+          'referredBy', 'referralCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isOptionalString(data, 'email', 200) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        isOptionalString(data, 'username', 64) &&
+        isOptionalString(data, 'telegramId', 64) &&
+        isOptionalString(data, 'photoUrl', 500) &&
+        data.language in ['uz', 'ru'] &&
+        data.role in ['user', 'admin'] &&
+        data.isPremium is bool &&
+        isOptionalString(data, 'premiumUntil', 40) &&
+        data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32 &&
+        data.referralCode.matches('^[A-Z0-9\\-]+$') &&
+        isOptionalString(data, 'referredBy', 128) &&
+        data.referralCount is number && data.referralCount >= 0 && data.referralCount <= 1000000 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['id', 'slug', 'nameUz', 'nameRu', 'isPremiumOnly', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'slug', 'nameUz', 'nameRu', 'isPremiumOnly', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 64 &&
+        data.slug.matches('^[a-z0-9\\-]+$') &&
+        data.nameUz is string && data.nameUz.size() >= 1 && data.nameUz.size() <= 80 &&
+        data.nameRu is string && data.nameRu.size() >= 1 && data.nameRu.size() <= 80 &&
+        data.isPremiumOnly is bool &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidMovie(data) {
+      return data.keys().hasAll([
+        'id', 'code', 'titleUz', 'titleRu', 'titleLowerUz', 'titleLowerRu',
+        'descriptionUz', 'descriptionRu', 'releaseYear', 'categoryIds',
+        'durationMinutes', 'language', 'posterUrl', 'telegramChannelId',
+        'telegramMessageId', 'telegramPostUrl', 'isFeatured', 'isPremiumOnly',
+        'viewsCount', 'telegramOpensCount', 'searchHitsCount', 'ratingSum',
+        'ratingCount', 'averageRating', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'code', 'titleUz', 'titleRu', 'titleLowerUz', 'titleLowerRu',
+        'descriptionUz', 'descriptionRu', 'releaseYear', 'categoryIds',
+        'durationMinutes', 'language', 'posterUrl', 'telegramChannelId',
+        'telegramMessageId', 'telegramPostUrl', 'isFeatured', 'isPremiumOnly',
+        'viewsCount', 'telegramOpensCount', 'searchHitsCount', 'ratingSum',
+        'ratingCount', 'averageRating', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.code.matches('^[A-Z0-9\\-]+$') &&
+      data.titleUz is string && data.titleUz.size() >= 1 && data.titleUz.size() <= 180 &&
+      data.titleRu is string && data.titleRu.size() >= 1 && data.titleRu.size() <= 180 &&
+      data.titleLowerUz is string && data.titleLowerUz.size() >= 1 && data.titleLowerUz.size() <= 180 &&
+      data.titleLowerRu is string && data.titleLowerRu.size() >= 1 && data.titleLowerRu.size() <= 180 &&
+      data.descriptionUz is string && data.descriptionUz.size() >= 1 && data.descriptionUz.size() <= 3000 &&
+      data.descriptionRu is string && data.descriptionRu.size() >= 1 && data.descriptionRu.size() <= 3000 &&
+      data.releaseYear is number && data.releaseYear >= 1900 && data.releaseYear <= 2035 &&
+      data.categoryIds is list && data.categoryIds.size() <= 10 &&
+      (data.categoryIds.size() == 0 || data.categoryIds[0] is string) &&
+      data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 1200 &&
+      data.language is string && data.language.size() >= 1 && data.language.size() <= 60 &&
+      isSafeHttpUrl(data.posterUrl) &&
+      data.telegramChannelId is string && data.telegramChannelId.size() >= 1 && data.telegramChannelId.size() <= 128 &&
+      data.telegramMessageId is number && data.telegramMessageId >= 1 &&
+      isTelegramUrl(data.telegramPostUrl) &&
+      data.isFeatured is bool &&
+      data.isPremiumOnly is bool &&
+      data.viewsCount is number && data.viewsCount >= 0 &&
+      data.telegramOpensCount is number && data.telegramOpensCount >= 0 &&
+      data.searchHitsCount is number && data.searchHitsCount >= 0 &&
+      data.ratingSum is number && data.ratingSum >= 0 &&
+      data.ratingCount is number && data.ratingCount >= 0 &&
+      data.averageRating is number && data.averageRating >= 0 && data.averageRating <= 5 &&
+      data.createdAt is string && data.createdAt.size() <= 40 &&
+      data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidFavorite(data) {
+      return data.keys().hasAll(['id', 'userId', 'movieId', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'movieId', 'createdAt']) &&
+        data.id is string && data.id.size() >= 3 && data.id.size() <= 256 &&
+        isValidId(data.userId) &&
+        isValidId(data.movieId) &&
+        data.userId == request.auth.uid &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidRating(data) {
+      return data.keys().hasAll(['id', 'userId', 'movieId', 'stars', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'movieId', 'stars', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id.size() >= 3 && data.id.size() <= 256 &&
+        isValidId(data.userId) &&
+        isValidId(data.movieId) &&
+        data.userId == request.auth.uid &&
+        data.stars is number && data.stars >= 1 && data.stars <= 5 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidMandatoryChannel(data) {
+      return data.keys().hasAll(['id', 'title', 'channelId', 'inviteUrl', 'isEnabled', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'title', 'channelId', 'username', 'inviteUrl', 'isEnabled', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.channelId is string && data.channelId.size() >= 2 && data.channelId.size() <= 128 &&
+        isOptionalString(data, 'username', 100) &&
+        isTelegramUrl(data.inviteUrl) &&
+        data.isEnabled is bool &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll(['id', 'referrerUid', 'referredUid', 'referralCode', 'rewardGranted', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'referrerUid', 'referredUid', 'referralCode', 'rewardGranted', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.referrerUid) &&
+        isValidId(data.referredUid) &&
+        data.referrerUid != data.referredUid &&
+        data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32 &&
+        data.rewardGranted is bool &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidPremiumPlan(data) {
+      return data.keys().hasAll(['id', 'nameUz', 'nameRu', 'priceUzs', 'durationDays', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'nameUz', 'nameRu', 'descriptionUz', 'descriptionRu', 'priceUzs', 'durationDays', 'isActive', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.nameUz is string && data.nameUz.size() >= 1 && data.nameUz.size() <= 100 &&
+        data.nameRu is string && data.nameRu.size() >= 1 && data.nameRu.size() <= 100 &&
+        isOptionalString(data, 'descriptionUz', 600) &&
+        isOptionalString(data, 'descriptionRu', 600) &&
+        data.priceUzs is number && data.priceUzs >= 0 && data.priceUzs <= 100000000 &&
+        data.durationDays is number && data.durationDays >= 1 && data.durationDays <= 3650 &&
+        data.isActive is bool &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['id', 'userId', 'planId', 'status', 'startsAt', 'endsAt', 'grantedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'planId', 'status', 'startsAt', 'endsAt', 'grantedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        isValidId(data.planId) &&
+        data.status in ['active', 'expired', 'canceled'] &&
+        data.startsAt is string && data.startsAt.size() <= 40 &&
+        data.endsAt is string && data.endsAt.size() <= 40 &&
+        data.grantedBy is string && data.grantedBy.size() <= 128 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['id', 'userId', 'planId', 'amountUzs', 'method', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'planId', 'amountUzs', 'method', 'referenceNote', 'status', 'verifiedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        isValidId(data.planId) &&
+        data.amountUzs is number && data.amountUzs >= 0 && data.amountUzs <= 100000000 &&
+        data.method is string && data.method.size() >= 1 && data.method.size() <= 60 &&
+        isOptionalString(data, 'referenceNote', 300) &&
+        data.status in ['pending', 'verified', 'rejected'] &&
+        isOptionalString(data, 'verifiedBy', 128) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidAd(data) {
+      return data.keys().hasAll(['id', 'titleUz', 'titleRu', 'isEnabled', 'impressionsCount', 'clicksCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'titleUz', 'titleRu', 'bodyUz', 'bodyRu', 'imageUrl',
+          'buttonLabelUz', 'buttonLabelRu', 'targetUrl', 'startsAt', 'endsAt',
+          'isEnabled', 'impressionsCount', 'clicksCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.titleUz is string && data.titleUz.size() >= 1 && data.titleUz.size() <= 140 &&
+        data.titleRu is string && data.titleRu.size() >= 1 && data.titleRu.size() <= 140 &&
+        isOptionalString(data, 'bodyUz', 500) &&
+        isOptionalString(data, 'bodyRu', 500) &&
+        isOptionalString(data, 'imageUrl', 600) &&
+        isOptionalString(data, 'buttonLabelUz', 60) &&
+        isOptionalString(data, 'buttonLabelRu', 60) &&
+        isOptionalString(data, 'targetUrl', 400) &&
+        isOptionalString(data, 'startsAt', 40) &&
+        isOptionalString(data, 'endsAt', 40) &&
+        data.isEnabled is bool &&
+        data.impressionsCount is number && data.impressionsCount >= 0 &&
+        data.clicksCount is number && data.clicksCount >= 0 &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidSearchHistory(data) {
+      return data.keys().hasAll(['id', 'userId', 'query', 'searchType', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'query', 'searchType', 'matchedMovieId', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.query is string && data.query.size() >= 1 && data.query.size() <= 120 &&
+        data.searchType in ['title', 'code'] &&
+        isOptionalString(data, 'matchedMovieId', 128) &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidMovieStatEvent(data) {
+      return data.keys().hasAll(['id', 'eventType', 'movieId', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'eventType', 'movieId', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.eventType in ['view', 'telegram_open', 'search'] &&
+        isValidId(data.movieId) &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidBroadcast(data) {
+      return data.keys().hasAll(['id', 'title', 'messageText', 'targetAudience', 'sentCount', 'failedCount', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'title', 'messageText', 'targetAudience', 'sentCount', 'failedCount', 'createdBy', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 3500 &&
+        data.targetAudience in ['all', 'premium', 'uz', 'ru'] &&
+        data.sentCount is number && data.sentCount >= 0 &&
+        data.failedCount is number && data.failedCount >= 0 &&
+        data.createdBy is string && data.createdBy.size() <= 128 &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+        'siteName', 'defaultLanguage', 'hideAdsForPremium', 'referralRewardDays',
+        'freeFavoritesLimit', 'premiumFavoritesLimit', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'siteName', 'defaultLanguage', 'hideAdsForPremium', 'referralRewardDays',
+        'freeFavoritesLimit', 'premiumFavoritesLimit', 'botUsername',
+        'primaryMovieChannelUrl', 'updatedAt'
+      ]) &&
+      data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 80 &&
+      data.defaultLanguage in ['uz', 'ru'] &&
+      data.hideAdsForPremium is bool &&
+      data.referralRewardDays is number && data.referralRewardDays >= 0 && data.referralRewardDays <= 365 &&
+      data.freeFavoritesLimit is number && data.freeFavoritesLimit >= 1 && data.freeFavoritesLimit <= 500 &&
+      data.premiumFavoritesLimit is number && data.premiumFavoritesLimit >= 1 && data.premiumFavoritesLimit <= 5000 &&
+      isOptionalString(data, 'botUsername', 80) &&
+      isOptionalString(data, 'primaryMovieChannelUrl', 300) &&
+      data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    // 1. Admins collection
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(uid) && isAdmin() && isValidAdminRecord(incoming());
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // 2. Profiles collection (PII isolated to owner or admin)
+    match /profiles/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isVerifiedUser() && isValidProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(uid) &&
+          incoming().uid == request.auth.uid &&
+          incoming().role == 'user' &&
+          incoming().isPremium == false &&
+          incoming().referralCount == 0
+        )
+      );
+      allow update: if isValidId(uid) && isVerifiedUser() && isValidProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(uid) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().role == existing().role &&
+          incoming().isPremium == existing().isPremium &&
+          incoming().referralCount == existing().referralCount &&
+          incoming().referralCode == existing().referralCode &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'language', 'photoUrl', 'telegramId', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // 3. Categories (public read, admin write)
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create, update: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming());
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // 4. Movies (public read, admin full CRUD, tightly scoped counter increments)
+    match /movies/{movieId} {
+      allow get: if isValidId(movieId);
+      allow list: if true;
+      allow create: if isValidId(movieId) && isAdmin() && isValidMovie(incoming());
+      allow update: if isValidId(movieId) && isValidMovie(incoming()) && (
+        isAdmin() ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) && incoming().viewsCount == existing().viewsCount + 1) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['telegramOpensCount']) && incoming().telegramOpensCount == existing().telegramOpensCount + 1) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['searchHitsCount']) && incoming().searchHitsCount == existing().searchHitsCount + 1) ||
+        (isVerifiedUser() && incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount', 'averageRating']))
+      );
+      allow delete: if isValidId(movieId) && isAdmin();
+    }
+
+    // 5. Favorites (owner or admin only)
+    match /favorites/{favoriteId} {
+      allow get: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidFavorite(incoming()) &&
+        exists(/databases/$(database)/documents/movies/$(incoming().movieId));
+      allow update: if false;
+      allow delete: if isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 6. Ratings (public read for rankings, owner create/update)
+    match /ratings/{ratingId} {
+      allow get: if true;
+      allow list: if true;
+      allow create: if isVerifiedUser() && isValidRating(incoming()) &&
+        exists(/databases/$(database)/documents/movies/$(incoming().movieId));
+      allow update: if isVerifiedUser() && isValidRating(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().movieId == existing().movieId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['stars', 'updatedAt']);
+      allow delete: if isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 7. Mandatory Telegram channels
+    match /mandatory_channels/{channelId} {
+      allow get: if isValidId(channelId);
+      allow list: if true;
+      allow create, update: if isValidId(channelId) && isAdmin() && isValidMandatoryChannel(incoming());
+      allow delete: if isValidId(channelId) && isAdmin();
+    }
+
+    // 8. Referrals (owner reads their own, admin manages all)
+    match /referrals/{referralId} {
+      allow get: if isValidId(referralId) && isSignedIn() && (
+        existing().referrerUid == request.auth.uid ||
+        existing().referredUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.referredUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(referralId) && isVerifiedUser() && isValidReferral(incoming()) && (
+        isAdmin() || (incoming().referredUid == request.auth.uid && incoming().rewardGranted == false)
+      );
+      allow update, delete: if isValidId(referralId) && isAdmin();
+    }
+
+    // 9. Premium plans
+    match /premium_plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if true;
+      allow create, update: if isValidId(planId) && isAdmin() && isValidPremiumPlan(incoming());
+      allow delete: if isValidId(planId) && isAdmin();
+    }
+
+    // 10. Premium subscriptions
+    match /premium_subscriptions/{subId} {
+      allow get: if isValidId(subId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create, update: if isValidId(subId) && isAdmin() && isValidSubscription(incoming());
+      allow delete: if isValidId(subId) && isAdmin();
+    }
+
+    // 11. Payments (users can submit pending only; admin verifies)
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(paymentId) && isVerifiedUser() && isValidPayment(incoming()) && (
+        isAdmin() || (incoming().userId == request.auth.uid && incoming().status == 'pending' && !('verifiedBy' in incoming()))
+      );
+      allow update: if isValidId(paymentId) && isAdmin() && isValidPayment(incoming());
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // 12. Advertisements (public read, admin CRUD, bounded impression/click counters)
+    match /advertisements/{adId} {
+      allow get: if isValidId(adId);
+      allow list: if true;
+      allow create: if isValidId(adId) && isAdmin() && isValidAd(incoming());
+      allow update: if isValidId(adId) && isValidAd(incoming()) && (
+        isAdmin() ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['impressionsCount']) && incoming().impressionsCount == existing().impressionsCount + 1) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['clicksCount']) && incoming().clicksCount == existing().clicksCount + 1)
+      );
+      allow delete: if isValidId(adId) && isAdmin();
+    }
+
+    // 13. Search history (private per user)
+    match /search_history/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(entryId) && isVerifiedUser() && isValidSearchHistory(incoming());
+      allow update: if false;
+      allow delete: if isValidId(entryId) && isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 14. Movie statistics events
+    match /movie_statistics/{eventId} {
+      allow get: if isValidId(eventId) && isAdmin();
+      allow list: if true;
+      allow create: if isValidId(eventId) && isValidMovieStatEvent(incoming()) &&
+        exists(/databases/$(database)/documents/movies/$(incoming().movieId));
+      allow update, delete: if isValidId(eventId) && isAdmin();
+    }
+
+    // 15. Broadcast history (admin only)
+    match /broadcast_history/{broadcastId} {
+      allow get: if isValidId(broadcastId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidId(broadcastId) && isAdmin() && isValidBroadcast(incoming());
+      allow delete: if isValidId(broadcastId) && isAdmin();
+    }
+
+    // 16. Admin / platform settings
+    match /admin_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if isAdmin();
+      allow create, update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming());
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+  }
+}
