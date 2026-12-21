@@ -8,11 +8,17 @@ import { fileURLToPath } from 'url';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { BotStore } from './server/botStore.ts';
-import type { BotAdminDeps } from './server/botAdmin.ts';
+import {
+  DEFAULT_UZBEK_CATEGORIES,
+  type BotAdminDeps,
+  type BotSettingsRecord,
+  type MovieChannelRecord,
+  type PromoBannerRecord,
+} from './server/botAdmin.ts';
 import { validateTelegramInitData } from './server/telegramAuth.ts';
 import {
   checkUserSubscriptions,
@@ -519,6 +525,10 @@ async function loadMiniAppMovies() {
     .map(({ id: docId, fields: f }) => {
       const titleUz = readRestString(f, 'titleUz');
       const titleRu = readRestString(f, 'titleRu');
+      const editorialRating = readRestNumber(f, 'editorialRating');
+      const postUrl = readRestString(f, 'telegramPostUrl');
+      const parsedPost = parseTelegramPostUrlStrict(postUrl);
+      const isPrivateLink = Boolean(parsedPost && parsedPost.normalizedUrl.includes('/c/'));
       return {
         id: readRestString(f, 'id') || docId,
         code: readRestString(f, 'code'),
@@ -533,14 +543,17 @@ async function loadMiniAppMovies() {
         durationMinutes: readRestNumber(f, 'durationMinutes'),
         language: readRestString(f, 'language'),
         quality: readRestString(f, 'quality'),
+        editorialRating: editorialRating > 0 ? editorialRating : undefined,
+        movieChannelDocId: readRestString(f, 'movieChannelDocId') || undefined,
         posterUrl: readRestString(f, 'posterUrl'),
         telegramChannelId: readRestString(f, 'telegramChannelId'),
         telegramMessageId: readRestNumber(f, 'telegramMessageId'),
-        telegramPostUrl: readRestString(f, 'telegramPostUrl'),
+        telegramPostUrl: postUrl,
         telegramVideoFileId: readRestString(f, 'telegramVideoFileId'),
         deliveryMode: (readRestString(f, 'deliveryMode') === 'bot_video'
           ? 'bot_video'
           : 'channel_post') as 'channel_post' | 'bot_video',
+        isPrivateLink,
         isFeatured: readRestBool(f, 'isFeatured'),
         isPremiumOnly: readRestBool(f, 'isPremiumOnly'),
         viewsCount: readRestNumber(f, 'viewsCount'),
@@ -554,6 +567,104 @@ async function loadMiniAppMovies() {
       };
     })
     .filter((m) => m.id && (m.titleUz || m.titleRu));
+}
+
+async function loadActiveAdvertisementsPublic(): Promise<PromoBannerRecord[]> {
+  const docs = await fetchPublicCollection('advertisements', 50);
+  const nowMs = Date.now();
+  return docs
+    .map(({ id: docId, fields: f }) => ({
+      id: readRestString(f, 'id') || docId,
+      titleUz: readRestString(f, 'titleUz') || readRestString(f, 'titleRu'),
+      bodyUz: readRestString(f, 'bodyUz') || readRestString(f, 'bodyRu') || undefined,
+      imageUrl: readRestString(f, 'imageUrl') || undefined,
+      buttonLabelUz: readRestString(f, 'buttonLabelUz') || 'Batafsil',
+      targetUrl: readRestString(f, 'targetUrl') || undefined,
+      isEnabled: readRestBool(f, 'isEnabled'),
+      clicksCount: readRestNumber(f, 'clicksCount'),
+      startsAt: readRestString(f, 'startsAt'),
+      endsAt: readRestString(f, 'endsAt'),
+      createdAt: readRestString(f, 'createdAt'),
+      updatedAt: readRestString(f, 'updatedAt'),
+    }))
+    .filter((ad) => {
+      if (!ad.isEnabled || !ad.titleUz) return false;
+      if (ad.startsAt && new Date(ad.startsAt).getTime() > nowMs) return false;
+      if (ad.endsAt && new Date(ad.endsAt).getTime() < nowMs) return false;
+      return true;
+    })
+    .map(({ startsAt: _s, endsAt: _e, ...rest }) => rest);
+}
+
+async function loadMovieChannelsAdmin(): Promise<MovieChannelRecord[]> {
+  if (!adminFirestore) return [];
+  try {
+    const snap = await adminFirestore.collection('movie_channels').get();
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.id || d.id),
+          title: String(data.title || ''),
+          channelId: String(data.channelId || ''),
+          username: typeof data.username === 'string' ? data.username : undefined,
+          inviteUrl: typeof data.inviteUrl === 'string' ? data.inviteUrl : undefined,
+          channelType: (data.channelType === 'private' ? 'private' : 'public') as 'public' | 'private',
+          categoryId: typeof data.categoryId === 'string' ? data.categoryId : undefined,
+          isActive: data.isActive !== false,
+          memberCount: typeof data.memberCount === 'number' ? data.memberCount : undefined,
+          botIsAdmin: typeof data.botIsAdmin === 'boolean' ? data.botIsAdmin : undefined,
+          lastCheckedAt: typeof data.lastCheckedAt === 'string' ? data.lastCheckedAt : undefined,
+          createdAt: typeof data.createdAt === 'string' ? data.createdAt : undefined,
+          updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+        };
+      })
+      .filter((c) => c.id && c.channelId)
+      .sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+  } catch (err) {
+    logBot('error', 'load_movie_channels_error', { error: (err as Error).message });
+    return [];
+  }
+}
+
+async function loadPromoBannersAdmin(): Promise<PromoBannerRecord[]> {
+  if (!adminFirestore) return [];
+  try {
+    const snap = await adminFirestore.collection('advertisements').get();
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.id || d.id),
+          titleUz: String(data.titleUz || data.titleRu || ''),
+          bodyUz: typeof data.bodyUz === 'string' ? data.bodyUz : undefined,
+          imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : undefined,
+          buttonLabelUz: typeof data.buttonLabelUz === 'string' ? data.buttonLabelUz : 'Batafsil',
+          targetUrl: typeof data.targetUrl === 'string' ? data.targetUrl : undefined,
+          isEnabled: Boolean(data.isEnabled),
+          clicksCount: typeof data.clicksCount === 'number' ? data.clicksCount : 0,
+          createdAt: typeof data.createdAt === 'string' ? data.createdAt : undefined,
+          updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+        };
+      })
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  } catch (err) {
+    logBot('error', 'load_promo_banners_error', { error: (err as Error).message });
+    return [];
+  }
+}
+
+function slugifyUz(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[^\w\s-]/g, '')
+      .trim()
+      .replace(/[\s_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32) || `cat-${Date.now().toString(36)}`
+  );
 }
 
 async function loadPublicCategories(): Promise<PublicCategory[]> {
@@ -724,11 +835,84 @@ const botAdminDeps: BotAdminDeps = {
   },
   loadCategories: loadPublicCategories,
   loadAllChannels: loadAllMandatoryChannels,
+  loadMovieChannels: loadMovieChannelsAdmin,
+  loadPromoBanners: loadPromoBannersAdmin,
+  getSettings: async (): Promise<BotSettingsRecord> => {
+    if (!adminFirestore) {
+      return { siteName: 'FILMPLAYX', botUsername: activeBotUsername };
+    }
+    try {
+      const snap = await adminFirestore.collection('settings').doc('global').get();
+      const d = snap.exists ? (snap.data() as Record<string, unknown>) : {};
+      return {
+        siteName: typeof d.siteName === 'string' && d.siteName ? d.siteName : 'FILMPLAYX',
+        primaryMovieChannelUrl:
+          typeof d.primaryMovieChannelUrl === 'string' ? d.primaryMovieChannelUrl : undefined,
+        botUsername: activeBotUsername || (typeof d.botUsername === 'string' ? d.botUsername : ''),
+        updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : undefined,
+      };
+    } catch {
+      return { siteName: 'FILMPLAYX', botUsername: activeBotUsername };
+    }
+  },
+  updateSettings: async (patch) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      const ref = adminFirestore.collection('settings').doc('global');
+      const snap = await ref.get();
+      const prev = snap.exists ? (snap.data() as Record<string, unknown>) : {};
+      const now = new Date().toISOString();
+      const next = {
+        siteName: patch.siteName ?? (typeof prev.siteName === 'string' ? prev.siteName : 'FILMPLAYX'),
+        defaultLanguage: 'uz',
+        hideAdsForPremium: typeof prev.hideAdsForPremium === 'boolean' ? prev.hideAdsForPremium : true,
+        referralRewardDays: typeof prev.referralRewardDays === 'number' ? prev.referralRewardDays : 3,
+        freeFavoritesLimit: typeof prev.freeFavoritesLimit === 'number' ? prev.freeFavoritesLimit : 50,
+        premiumFavoritesLimit:
+          typeof prev.premiumFavoritesLimit === 'number' ? prev.premiumFavoritesLimit : 500,
+        botUsername: activeBotUsername || '',
+        primaryMovieChannelUrl:
+          patch.primaryMovieChannelUrl ??
+          (typeof prev.primaryMovieChannelUrl === 'string' ? prev.primaryMovieChannelUrl : ''),
+        updatedAt: now,
+      };
+      await ref.set(next, { merge: true });
+      return { ok: true, settings: next };
+    } catch (err) {
+      logBot('error', 'bot_admin_update_settings_error', { error: (err as Error).message });
+      return { ok: false, error: 'Sozlamalarni saqlab bo‘lmadi.' };
+    }
+  },
   saveMovie: async (input) => {
     if (!adminFirestore) {
       return { ok: false, error: 'Firestore Admin sozlanmagan (FIREBASE_SERVICE_ACCOUNT_JSON).' };
     }
     try {
+      // Duplicate prevention by exact post URL or normalized title + releaseYear
+      const existing = await loadMiniAppMovies();
+      const normTitle = input.titleUz.trim().toLowerCase();
+      const normUrl = (input.telegramPostUrl || '').trim().toLowerCase();
+      const dup = existing.find((m) => {
+        if (input.id && m.id === input.id) return false;
+        if (
+          input.deliveryMode === 'channel_post' &&
+          normUrl &&
+          m.telegramPostUrl &&
+          m.telegramPostUrl.trim().toLowerCase() === normUrl
+        ) {
+          return true;
+        }
+        return m.titleLowerUz === normTitle && m.releaseYear === input.releaseYear;
+      });
+      if (dup) {
+        return {
+          ok: false,
+          error: `Bu film bazada allaqachon mavjud: «${dup.titleUz}» (${dup.releaseYear}) — ${dup.code}.`,
+        };
+      }
+
       const id = input.id?.trim() || generateShortDocId('mv');
       const now = new Date().toISOString();
       const movieDoc = {
@@ -743,8 +927,12 @@ const botAdminDeps: BotAdminDeps = {
         releaseYear: input.releaseYear,
         categoryIds: input.categoryIds || [],
         durationMinutes: 100,
-        language: "O'zbekcha",
-        quality: input.quality || '',
+        language: input.language || "O'zbekcha",
+        quality: input.quality || 'Full HD 1080p',
+        ...(typeof input.editorialRating === 'number' && input.editorialRating >= 1 && input.editorialRating <= 10
+          ? { editorialRating: input.editorialRating }
+          : {}),
+        ...(input.movieChannelDocId ? { movieChannelDocId: input.movieChannelDocId } : {}),
         posterUrl: input.posterUrl || '',
         telegramChannelId: input.telegramChannelId || 'bot_upload',
         telegramMessageId: Math.max(1, Number(input.telegramMessageId || 1)),
@@ -803,6 +991,82 @@ const botAdminDeps: BotAdminDeps = {
       return { ok: false, error: 'Filmni o‘chirib bo‘lmadi.' };
     }
   },
+  saveCategory: async (input) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      const id = input.id?.trim() || slugifyUz(input.nameUz);
+      const ref = adminFirestore.collection('categories').doc(id);
+      const existingSnap = await ref.get();
+      const prev = existingSnap.exists ? (existingSnap.data() as Record<string, unknown>) : null;
+      const now = new Date().toISOString();
+      const catDoc = {
+        id,
+        slug: typeof prev?.slug === 'string' ? prev.slug : id,
+        nameUz: input.nameUz.trim(),
+        nameRu: (input.nameRu || input.nameUz).trim(),
+        isPremiumOnly: typeof prev?.isPremiumOnly === 'boolean' ? prev.isPremiumOnly : false,
+        sortOrder:
+          typeof input.sortOrder === 'number'
+            ? input.sortOrder
+            : typeof prev?.sortOrder === 'number'
+              ? prev.sortOrder
+              : 20,
+        createdAt: typeof prev?.createdAt === 'string' ? prev.createdAt : now,
+        updatedAt: now,
+      };
+      await ref.set(catDoc);
+      return { ok: true, category: catDoc };
+    } catch (err) {
+      logBot('error', 'bot_admin_save_category_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kategoriyani saqlab bo‘lmadi.' };
+    }
+  },
+  deleteCategory: async (categoryId) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      await adminFirestore.collection('categories').doc(categoryId).delete();
+      return { ok: true };
+    } catch (err) {
+      logBot('error', 'bot_admin_delete_category_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kategoriyani o‘chirib bo‘lmadi.' };
+    }
+  },
+  seedDefaultCategories: async () => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      const existing = await loadPublicCategories();
+      const existingIds = new Set(existing.map((c) => c.id));
+      const existingNames = new Set(existing.map((c) => c.nameUz.trim().toLowerCase()));
+      const now = new Date().toISOString();
+      let added = 0;
+      for (const cat of DEFAULT_UZBEK_CATEGORIES) {
+        if (existingIds.has(cat.id) || existingNames.has(cat.nameUz.trim().toLowerCase())) {
+          continue;
+        }
+        await adminFirestore.collection('categories').doc(cat.id).set({
+          id: cat.id,
+          slug: cat.slug,
+          nameUz: cat.nameUz,
+          nameRu: cat.nameRu,
+          isPremiumOnly: false,
+          sortOrder: cat.sortOrder,
+          createdAt: now,
+          updatedAt: now,
+        });
+        added += 1;
+      }
+      return { ok: true, added, total: existing.length + added };
+    } catch (err) {
+      logBot('error', 'bot_admin_seed_categories_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kategoriyalarni qo‘shib bo‘lmadi.' };
+    }
+  },
   saveChannel: async (input) => {
     if (!adminFirestore) {
       return { ok: false, error: 'Firestore Admin sozlanmagan.' };
@@ -859,6 +1123,142 @@ const botAdminDeps: BotAdminDeps = {
     } catch (err) {
       logBot('error', 'bot_admin_delete_channel_error', { error: (err as Error).message });
       return { ok: false, error: 'Kanalni o‘chirib bo‘lmadi.' };
+    }
+  },
+  saveMovieChannel: async (input) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      const id = input.id?.trim() || generateShortDocId('mch');
+      const ref = adminFirestore.collection('movie_channels').doc(id);
+      const existingSnap = await ref.get();
+      const prev = existingSnap.exists ? (existingSnap.data() as Record<string, unknown>) : null;
+      const now = new Date().toISOString();
+      const cleanChannelId = input.channelId.trim();
+      const username = cleanChannelId.startsWith('@') ? cleanChannelId.slice(1) : undefined;
+      const doc: MovieChannelRecord = {
+        id,
+        title: input.title.trim(),
+        channelId: cleanChannelId,
+        ...(username ? { username } : {}),
+        ...(input.inviteUrl ? { inviteUrl: input.inviteUrl.trim() } : {}),
+        channelType: input.channelType === 'private' ? 'private' : 'public',
+        ...(input.categoryId ? { categoryId: input.categoryId } : {}),
+        isActive: typeof input.isActive === 'boolean' ? input.isActive : true,
+        ...(typeof input.memberCount === 'number' ? { memberCount: input.memberCount } : {}),
+        ...(typeof input.botIsAdmin === 'boolean' ? { botIsAdmin: input.botIsAdmin } : {}),
+        ...(input.lastCheckedAt ? { lastCheckedAt: input.lastCheckedAt } : {}),
+        createdAt: typeof prev?.createdAt === 'string' ? prev.createdAt : now,
+        updatedAt: now,
+      };
+      await ref.set(doc);
+      return { ok: true, channel: doc };
+    } catch (err) {
+      logBot('error', 'bot_admin_save_movie_channel_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kino kanalini saqlab bo‘lmadi.' };
+    }
+  },
+  toggleMovieChannel: async (id, isActive) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      await adminFirestore.collection('movie_channels').doc(id).update({
+        isActive,
+        updatedAt: new Date().toISOString(),
+      });
+      return { ok: true };
+    } catch (err) {
+      logBot('error', 'bot_admin_toggle_movie_channel_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kanal holatini yangilab bo‘lmadi.' };
+    }
+  },
+  deleteMovieChannel: async (id) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      await adminFirestore.collection('movie_channels').doc(id).delete();
+      return { ok: true };
+    } catch (err) {
+      logBot('error', 'bot_admin_delete_movie_channel_error', { error: (err as Error).message });
+      return { ok: false, error: 'Kino kanalini o‘chirib bo‘lmadi.' };
+    }
+  },
+  savePromoBanner: async (input) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      const id = input.id?.trim() || generateShortDocId('ad');
+      const now = new Date().toISOString();
+      const doc = {
+        id,
+        titleUz: input.titleUz.trim(),
+        titleRu: input.titleUz.trim(),
+        bodyUz: (input.bodyUz || '').trim(),
+        bodyRu: (input.bodyUz || '').trim(),
+        imageUrl: (input.imageUrl || '').trim(),
+        buttonLabelUz: (input.buttonLabelUz || 'Batafsil').trim(),
+        buttonLabelRu: (input.buttonLabelUz || 'Batafsil').trim(),
+        targetUrl: (input.targetUrl || '').trim(),
+        isEnabled: typeof input.isEnabled === 'boolean' ? input.isEnabled : true,
+        impressionsCount: 0,
+        clicksCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await adminFirestore.collection('advertisements').doc(id).set(doc);
+      return { ok: true, banner: doc };
+    } catch (err) {
+      logBot('error', 'bot_admin_save_banner_error', { error: (err as Error).message });
+      return { ok: false, error: 'Bannerni saqlab bo‘lmadi.' };
+    }
+  },
+  togglePromoBanner: async (id, isEnabled) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      await adminFirestore.collection('advertisements').doc(id).update({
+        isEnabled,
+        updatedAt: new Date().toISOString(),
+      });
+      return { ok: true };
+    } catch (err) {
+      logBot('error', 'bot_admin_toggle_banner_error', { error: (err as Error).message });
+      return { ok: false, error: 'Banner holatini yangilab bo‘lmadi.' };
+    }
+  },
+  deletePromoBanner: async (id) => {
+    if (!adminFirestore) {
+      return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    }
+    try {
+      await adminFirestore.collection('advertisements').doc(id).delete();
+      return { ok: true };
+    } catch (err) {
+      logBot('error', 'bot_admin_delete_banner_error', { error: (err as Error).message });
+      return { ok: false, error: 'Bannerni o‘chirib bo‘lmadi.' };
+    }
+  },
+  recordBroadcast: async (input) => {
+    if (!adminFirestore) return;
+    try {
+      const id = generateShortDocId('bc');
+      await adminFirestore.collection('broadcasts').doc(id).set({
+        id,
+        title: input.text.slice(0, 80) || (input.hasPhoto ? 'Rasm xabar' : 'Eʼlon'),
+        messageText: input.text.slice(0, 3500),
+        targetAudience: 'all',
+        sentCount: input.sentCount,
+        failedCount: input.failedCount,
+        createdBy: input.createdBy,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      logBot('warn', 'bot_admin_record_broadcast_error', { error: (err as Error).message });
     }
   },
   getStatsExtras: async () => ({
@@ -1368,11 +1768,12 @@ function formatPublicMiniAppUser(user: NonNullable<Awaited<ReturnType<BotStore['
     firstName: user.firstName,
     lastName: user.lastName,
     username: user.username,
-    language: user.language,
-    hasSelectedLanguage: user.hasSelectedLanguage,
+    language: 'uz' as const,
+    hasSelectedLanguage: true,
     favoriteMovieIds: user.favoriteMovieIds,
     ratings: user.ratings || {},
     searchHistory: user.searchHistory || [],
+    viewingHistory: user.viewingHistory || [],
     referralCount: user.referralCount,
     isVerifiedMember: user.isVerifiedMember,
     isPremium: Boolean(
@@ -1437,7 +1838,7 @@ app.post('/api/miniapp/session', rateLimit(60), async (req: Request, res: Respon
         missing: sub.missing.map((ch) => ({
           id: ch.id,
           title: ch.title,
-          channelId: ch.channelId,
+          channelId: ch.channelType === 'private' || ch.channelType === 'join_request' ? '' : ch.channelId,
           inviteUrl: ch.inviteUrl,
           channelType: ch.channelType || 'public',
           status: ch.status,
@@ -1474,7 +1875,7 @@ app.post('/api/miniapp/verify-subscription', rateLimit(40), async (req: Request,
       missing: sub.missing.map((ch) => ({
         id: ch.id,
         title: ch.title,
-        channelId: ch.channelId,
+        channelId: ch.channelType === 'private' || ch.channelType === 'join_request' ? '' : ch.channelId,
         inviteUrl: ch.inviteUrl,
         channelType: ch.channelType || 'public',
         status: ch.status,
@@ -1563,12 +1964,48 @@ app.post('/api/miniapp/ratings', rateLimit(40), async (req: Request, res: Respon
     res.status(403).json({ ok: false, error: 'Mandatory channel subscription required.' });
     return;
   }
+  const prevRating = (await botStore.getUser(verified.user.id))?.ratings?.[parsed.data.movieId]?.stars;
   const updated = await botStore.setUserRating(
     verified.user.id,
     parsed.data.movieId,
     parsed.data.stars
   );
-  res.json({ ok: true, ratings: updated?.ratings || {} });
+
+  // Sync aggregate rating to Firestore movie document if Admin Firestore is enabled
+  let averageRating: number | undefined;
+  let ratingCount: number | undefined;
+  if (adminFirestore) {
+    try {
+      const mRef = adminFirestore.collection('movies').doc(parsed.data.movieId);
+      await adminFirestore.runTransaction(async (tx) => {
+        const snap = await tx.get(mRef);
+        if (!snap.exists) return;
+        const d = snap.data() as Record<string, unknown>;
+        const curSum = typeof d.ratingSum === 'number' ? d.ratingSum : 0;
+        const curCount = typeof d.ratingCount === 'number' ? d.ratingCount : 0;
+        const nextSum =
+          typeof prevRating === 'number' ? curSum - prevRating + parsed.data.stars : curSum + parsed.data.stars;
+        const nextCount = typeof prevRating === 'number' ? curCount : curCount + 1;
+        const nextAvg = nextCount > 0 ? Math.round((nextSum / nextCount) * 10) / 10 : 0;
+        averageRating = nextAvg;
+        ratingCount = nextCount;
+        tx.update(mRef, {
+          ratingSum: Math.max(0, nextSum),
+          ratingCount: Math.max(0, nextCount),
+          averageRating: nextAvg,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+    } catch (err) {
+      logBot('warn', 'miniapp_rating_aggregate_failed', { error: (err as Error).message });
+    }
+  }
+
+  res.json({
+    ok: true,
+    ratings: updated?.ratings || {},
+    ...(averageRating !== undefined ? { averageRating, ratingCount } : {}),
+  });
 });
 
 // 6. Save Mini App search history entry
@@ -1593,7 +2030,7 @@ app.post('/api/miniapp/search-history', rateLimit(60), async (req: Request, res:
   res.json({ ok: true });
 });
 
-// 7. Mini App catalog loader (verifies initData; strips direct Telegram post URLs so users cannot bypass the /watch subscription gate)
+// 7. Mini App catalog loader (verifies initData; strips private channel IDs & raw post URLs)
 app.post('/api/miniapp/movies', rateLimit(60), async (req: Request, res: Response) => {
   const parsed = miniAppInitSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1606,27 +2043,77 @@ app.post('/api/miniapp/movies', rateLimit(60), async (req: Request, res: Respons
     return;
   }
   try {
-    const [rawMovies, categories] = await Promise.all([loadMiniAppMovies(), loadPublicCategories()]);
+    const [rawMovies, categories, advertisements, movieChannels] = await Promise.all([
+      loadMiniAppMovies(),
+      loadPublicCategories(),
+      loadActiveAdvertisementsPublic(),
+      loadMovieChannelsAdmin(),
+    ]);
+    const privateChDocIds = new Set(
+      movieChannels.filter((c) => c.channelType === 'private').map((c) => c.id)
+    );
     const movies = rawMovies.map(
       ({
-        telegramPostUrl: _u,
+        telegramPostUrl,
         telegramChannelId: _c,
         telegramMessageId: _m,
-        telegramVideoFileId: _v,
+        telegramVideoFileId,
+        movieChannelDocId,
         deliveryMode: _d,
+        isPrivateLink,
         ...safeMovie
-      }) => ({
-        ...safeMovie,
-        telegramChannelId: '',
-        telegramMessageId: 0,
-        telegramPostUrl: '',
-      })
+      }) => {
+        const hasValidLink = Boolean(
+          telegramVideoFileId || parseTelegramPostUrlStrict(telegramPostUrl)
+        );
+        const isPrivateChannel = Boolean(
+          isPrivateLink || (movieChannelDocId && privateChDocIds.has(movieChannelDocId))
+        );
+        return {
+          ...safeMovie,
+          hasValidLink,
+          isPrivateChannel,
+          telegramChannelId: '',
+          telegramMessageId: 0,
+          telegramPostUrl: '',
+        };
+      }
     );
-    res.json({ ok: true, movies, categories });
+    res.json({ ok: true, movies, categories, advertisements });
   } catch (err) {
     logBot('error', 'miniapp_movies_error', { error: (err as Error).message });
     res.status(502).json({ ok: false, error: 'Could not load movie catalog right now.' });
   }
+});
+
+// 7b. Track Mini App promotional banner clicks
+const miniAppAdClickSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  adId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+});
+
+app.post('/api/miniapp/ad-click', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppAdClickSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid ad click payload.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  if (adminFirestore) {
+    try {
+      await adminFirestore
+        .collection('advertisements')
+        .doc(parsed.data.adId)
+        .update({ clicksCount: FieldValue.increment(1) });
+    } catch {
+      // ignore missing ad
+    }
+  }
+  res.json({ ok: true });
 });
 
 // 8. Protected watch endpoint (verifies initData + live subscription + exact per-movie Telegram post URL)
@@ -1658,7 +2145,7 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
         missing: sub.missing.map((ch) => ({
           id: ch.id,
           title: ch.title,
-          channelId: ch.channelId,
+          channelId: ch.channelType === 'private' || ch.channelType === 'join_request' ? '' : ch.channelId,
           inviteUrl: ch.inviteUrl,
           channelType: ch.channelType || 'public',
           status: ch.status,
@@ -1671,9 +2158,34 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
     const movies = await loadMiniAppMovies();
     const movie = movies.find((m) => m.id === parsed.data.movieId);
     if (!movie) {
-      res.status(404).json({ ok: false, error: 'Film topilmadi / Фильм не найден.' });
+      res.status(404).json({ ok: false, error: 'Film topilmadi.' });
       return;
     }
+
+    const recordWatchStats = async () => {
+      await botStore.recordViewingHistory(verified.user.id, movie.id).catch(() => {});
+      if (adminFirestore) {
+        await adminFirestore
+          .collection('movies')
+          .doc(movie.id)
+          .update({
+            viewsCount: FieldValue.increment(1),
+            telegramOpensCount: FieldValue.increment(1),
+          })
+          .catch(() => {});
+        const evId = generateShortDocId('ev');
+        await adminFirestore
+          .collection('movie_statistics')
+          .doc(evId)
+          .set({
+            id: evId,
+            eventType: 'telegram_open',
+            movieId: movie.id,
+            createdAt: new Date().toISOString(),
+          })
+          .catch(() => {});
+      }
+    };
 
     if (movie.telegramVideoFileId) {
       const caption = [
@@ -1696,10 +2208,14 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
         });
         res.status(502).json({
           ok: false,
-          error: 'Film videosini botga yuborib bo‘lmadi. Avval @' + (activeBotUsername || 'PlayxFilm_bot') + ' ga /start yuboring.',
+          error:
+            'Film videosini botga yuborib bo‘lmadi. Avval @' +
+            (activeBotUsername || 'PlayxFilm_bot') +
+            ' ga /start yuboring.',
         });
         return;
       }
+      await recordWatchStats();
       res.json({
         ok: true,
         movieId: movie.id,
@@ -1713,16 +2229,25 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
     if (!parsedPost) {
       res.status(422).json({
         ok: false,
-        error: 'Ushbu film uchun toʻgʻri Telegram post havolasi kiritilmagan / Для этого фильма не указана корректная ссылка на пост в Telegram.',
+        error: 'Ushbu film uchun to‘g‘ri Telegram post havolasi kiritilmagan.',
       });
       return;
     }
 
+    const isPrivateChannel = parsedPost.normalizedUrl.includes('/c/');
+    await recordWatchStats();
     res.json({
       ok: true,
       movieId: movie.id,
       mode: 'channel_post',
       url: parsedPost.normalizedUrl,
+      isPrivateChannel,
+      ...(isPrivateChannel
+        ? {
+            accessNote:
+              'Bu film yopiq kanalda joylashgan. Agar post ochilmasa, kanal aʼzosi ekanligingizni tekshiring.',
+          }
+        : {}),
     });
   } catch (err) {
     logBot('error', 'miniapp_watch_error', { error: (err as Error).message });

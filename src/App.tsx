@@ -231,7 +231,7 @@ function PlayxApp() {
           return;
         }
         setMiniAppUser(data.user);
-        setLang(data.user.language);
+        setLang('uz');
         setMiniAppMissingChannels(data.subscription?.missing || []);
         setMiniAppHasPendingRequest(Boolean(data.subscription?.hasPendingRequest));
         setMiniAppConfigErrors(Boolean(data.subscription?.hasConfigErrors));
@@ -264,6 +264,8 @@ function PlayxApp() {
           mode?: 'bot_video' | 'channel_post';
           url?: string;
           error?: string;
+          isPrivateChannel?: boolean;
+          accessNote?: string;
           hasPendingRequest?: boolean;
           missing?: MissingMandatoryChannel[];
           hasConfigErrors?: boolean;
@@ -281,10 +283,7 @@ function PlayxApp() {
         if (!resp.ok || !data.ok || !data.url) {
           hapticNotify('error');
           notify(
-            data.error ||
-              (lang === 'uz'
-                ? 'Ushbu film uchun toʻgʻri Telegram havolasi kiritilmagan.'
-                : 'Для этого фильма не указана корректная ссылка в Telegram.'),
+            data.error || 'Ushbu film uchun to‘g‘ri Telegram havolasi kiritilmagan.',
             true
           );
           return;
@@ -294,12 +293,32 @@ function PlayxApp() {
         setMiniAppAllowed(true);
         setMiniAppMissingChannels([]);
         setMiniAppHasPendingRequest(false);
+        setMiniAppUser((u) => {
+          if (!u) return u;
+          const prev = (u.viewingHistory || []).filter((h) => h.movieId !== movie.id);
+          return {
+            ...u,
+            viewingHistory: [
+              { movieId: movie.id, watchedAt: new Date().toISOString() },
+              ...prev,
+            ].slice(0, 50),
+          };
+        });
+        setMovies((prev) =>
+          prev.map((m) =>
+            m.id === movie.id
+              ? {
+                  ...m,
+                  viewsCount: m.viewsCount + 1,
+                  telegramOpensCount: m.telegramOpensCount + 1,
+                }
+              : m
+          )
+        );
         if (data.mode === 'bot_video') {
-          notify(
-            lang === 'uz'
-              ? '🎬 Film Telegram bot chatiga yuborildi!'
-              : '🎬 Фильм отправлен в чат бота!'
-          );
+          notify('🎬 Film Telegram bot chatiga yuborildi!');
+        } else if (data.accessNote) {
+          notify(data.accessNote);
         }
         openTelegramLinkSafe(data.url);
       } catch {
@@ -452,6 +471,7 @@ function PlayxApp() {
         ok?: boolean;
         movies?: Movie[];
         categories?: Category[];
+        advertisements?: Advertisement[];
         missing?: MissingMandatoryChannel[];
         hasConfigErrors?: boolean;
         error?: string;
@@ -469,6 +489,7 @@ function PlayxApp() {
       }
       setMovies(data.movies || []);
       setCategories(data.categories || []);
+      setAds(data.advertisements || []);
     } catch {
       notify(
         lang === 'uz'
@@ -839,6 +860,8 @@ function PlayxApp() {
           const data = (await resp.json()) as {
             ok?: boolean;
             ratings?: MiniAppSessionUser['ratings'];
+            averageRating?: number;
+            ratingCount?: number;
             error?: string;
           };
           if (!resp.ok || !data.ok) {
@@ -847,7 +870,16 @@ function PlayxApp() {
           }
           hapticNotify('success');
           setMiniAppUser((u) => (u ? { ...u, ratings: data.ratings || u.ratings } : u));
-          notify(t.movie.ratingSaved);
+          if (typeof data.averageRating === 'number' && typeof data.ratingCount === 'number') {
+            setMovies((prev) =>
+              prev.map((m) =>
+                m.id === movie.id
+                  ? { ...m, averageRating: data.averageRating!, ratingCount: data.ratingCount! }
+                  : m
+              )
+            );
+          }
+          notify('Bahoyingiz saqlandi!');
         } catch (err) {
           notify((err as Error).message, true);
         }
@@ -1066,18 +1098,31 @@ function PlayxApp() {
     return (
       <>
         <MiniAppCatalog
-          lang={lang}
           movies={movies}
           categories={categories}
+          advertisements={ads}
+          viewingHistory={miniAppUser?.viewingHistory || []}
+          favoriteMovieIds={miniAppUser?.favoriteMovieIds || []}
+          userRatings={miniAppUser?.ratings || {}}
           loading={loadingCatalog}
           checkingWatchMovieId={checkingWatchMovieId}
-          onChangeLang={handleChangeLang}
           onWatchMovie={(movie) => void handleMiniAppWatch(movie)}
+          onToggleFavorite={(movie) => void handleToggleFavorite(movie)}
+          onRateMovie={(movie, stars) => void handleRateMovie(movie, stars)}
+          onAdClick={(ad) => {
+            const initData = getTelegramInitData();
+            if (!initData) return;
+            void fetch('/api/miniapp/ad-click', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ initData, adId: ad.id }),
+            }).catch(() => {});
+          }}
         />
         {toast ? (
           <div
             role="status"
-            className={`fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 rounded-xl px-4 py-3 text-sm font-medium border shadow-2xl ${
+            className={`fixed bottom-[72px] left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 rounded-xl px-4 py-3 text-sm font-medium border shadow-2xl ${
               toast.isError
                 ? 'bg-[#2A1014] border-[#C81E2B]/60 text-[#FECACA]'
                 : 'bg-[#18181F] border-[#32323E] text-[#F5F5F7]'

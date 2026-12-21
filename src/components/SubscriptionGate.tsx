@@ -8,7 +8,7 @@ import {
 import { FilmplayxLogo } from './FilmplayxLogo';
 
 interface SubscriptionGateProps {
-  lang: AppLanguage;
+  lang?: AppLanguage;
   userName?: string;
   movieTitle?: string;
   missingChannels: MissingMandatoryChannel[];
@@ -21,7 +21,6 @@ interface SubscriptionGateProps {
 }
 
 export function SubscriptionGate({
-  lang,
   userName,
   movieTitle,
   missingChannels,
@@ -32,22 +31,15 @@ export function SubscriptionGate({
   onBack,
   onVerify,
 }: SubscriptionGateProps) {
-  const isUz = lang === 'uz';
-
   const typeLabel = (channelType?: MissingMandatoryChannel['channelType']) => {
-    if (channelType === 'join_request') {
-      return isUz ? 'So‘rov orqali kanal' : 'Канал по заявке';
-    }
-    if (channelType === 'private') {
-      return isUz ? 'Yopiq kanal' : 'Закрытый канал';
-    }
-    return isUz ? 'Ochiq kanal' : 'Открытый канал';
+    if (channelType === 'join_request') return 'So‘rov orqali kanal';
+    if (channelType === 'private') return 'Yopiq kanal';
+    return 'Ochiq kanal';
   };
 
   return (
     <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col">
-      {/* Minimal single-row header */}
-      <header className="sticky top-0 z-30 h-14 bg-[#08080A]/92 backdrop-blur-md border-b border-[#26262F] px-4 flex items-center justify-between">
+      <header className="sticky top-0 z-30 h-[52px] bg-[#08080A]/94 backdrop-blur-md border-b border-[#26262F] px-4 flex items-center justify-between">
         {onBack ? (
           <button
             type="button"
@@ -58,10 +50,10 @@ export function SubscriptionGate({
             className="inline-flex items-center gap-1.5 min-h-[44px] pr-3 text-sm text-[#9A9AA6] hover:text-[#F5F5F7] transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>{isUz ? 'Katalog' : 'Каталог'}</span>
+            <span>Katalog</span>
           </button>
         ) : (
-          <div />
+          <div className="w-12" />
         )}
         <FilmplayxLogo size="sm" />
         <div className="w-12" />
@@ -74,7 +66,7 @@ export function SubscriptionGate({
           </div>
 
           <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#F5F5F7] leading-tight">
-            {isUz ? 'Obunani tasdiqlang' : 'Подтвердите подписку'}
+            Obunani tasdiqlang
           </h1>
 
           <p className="mt-2.5 text-sm text-[#9A9AA6] leading-relaxed">
@@ -82,19 +74,11 @@ export function SubscriptionGate({
               <span className="text-[#F5F5F7] font-medium">{userName}, </span>
             ) : null}
             {movieTitle ? (
-              isUz ? (
-                <>
-                  <span className="text-[#F5F5F7] font-medium">«{movieTitle}»</span> filmini tomosha qilish uchun quyidagi majburiy kanallarga obuna bo‘ling.
-                </>
-              ) : (
-                <>
-                  чтобы смотреть фильм <span className="text-[#F5F5F7] font-medium">«{movieTitle}»</span>, подпишитесь на обязательные каналы ниже.
-                </>
-              )
-            ) : isUz ? (
-              'Filmni tomosha qilish uchun quyidagi majburiy kanallarga obuna bo‘ling.'
+              <>
+                <span className="text-[#F5F5F7] font-medium">«{movieTitle}»</span> filmini tomosha qilish uchun quyidagi majburiy kanallarga obuna bo‘ling.
+              </>
             ) : (
-              'Чтобы смотреть фильм, подпишитесь на все обязательные каналы ниже.'
+              'Filmni tomosha qilish uchun quyidagi majburiy kanallarga obuna bo‘ling.'
             )}
           </p>
 
@@ -107,7 +91,6 @@ export function SubscriptionGate({
             </div>
           ) : null}
 
-          {/* Required channels list */}
           <div className="mt-6 space-y-3">
             {missingChannels.map((ch) => {
               const isPending = ch.status === 'pending_approval';
@@ -142,9 +125,7 @@ export function SubscriptionGate({
                     }}
                     className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#18181F] hover:bg-[#22222C] border border-[#32323E] hover:border-[#C81E2B]/60 text-[#F5F5F7] text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer"
                   >
-                    <span>
-                      {isUz ? '📢 Kanalga obuna bo‘lish' : '📢 Подписаться на канал'}
-                    </span>
+                    <span>📢 Kanalga obuna bo‘lish</span>
                   </button>
                 </div>
               );
@@ -160,9 +141,7 @@ export function SubscriptionGate({
 
           {hasConfigErrors ? (
             <p className="mt-3 text-xs text-[#D4A84F]/90 leading-relaxed">
-              {isUz
-                ? 'Eslatma: Kanal administratoriga bot huquqlarini tekshirish tavsiya etiladi.'
-                : 'Примечание: администратору канала рекомендуется проверить права бота.'}
+              Eslatma: Kanal administratoriga bot huquqlarini tekshirish tavsiya etiladi.
             </p>
           ) : null}
 
@@ -175,18 +154,8 @@ export function SubscriptionGate({
             }}
             className="mt-6 w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3.5 bg-[#C81E2B] hover:bg-[#A81622] active:scale-[0.99] text-white text-sm font-bold rounded-xl transition-all cursor-pointer disabled:opacity-60"
           >
-            {verifying ? (
-              <RefreshCw className="w-4 h-4 animate-spin" />
-            ) : null}
-            <span>
-              {verifying
-                ? isUz
-                  ? 'Tekshirilmoqda...'
-                  : 'Проверка...'
-                : isUz
-                ? '🔄 Tekshirish'
-                : '🔄 Проверить'}
-            </span>
+            {verifying ? <RefreshCw className="w-4 h-4 animate-spin" /> : null}
+            <span>{verifying ? 'Tekshirilmoqda...' : '🔄 Tekshirish'}</span>
           </button>
         </div>
       </main>

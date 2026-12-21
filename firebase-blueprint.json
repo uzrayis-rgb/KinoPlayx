@@ -67,10 +67,15 @@
         "categoryIds": { "type": "array" },
         "durationMinutes": { "type": "number" },
         "language": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "quality": { "type": "string", "maxLength": 40 },
+        "editorialRating": { "type": "number" },
+        "movieChannelDocId": { "type": "string", "maxLength": 128 },
         "posterUrl": { "type": "string", "maxLength": 600 },
         "telegramChannelId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "telegramMessageId": { "type": "number" },
         "telegramPostUrl": { "type": "string", "minLength": 12, "maxLength": 300 },
+        "telegramVideoFileId": { "type": "string", "maxLength": 256 },
+        "deliveryMode": { "type": "string", "enum": ["channel_post", "bot_video"] },
         "isFeatured": { "type": "boolean" },
         "isPremiumOnly": { "type": "boolean" },
         "viewsCount": { "type": "number" },
@@ -133,6 +138,27 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "title", "channelId", "inviteUrl", "isEnabled", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "MovieChannel": {
+      "title": "MovieChannel",
+      "description": "Public or private Telegram movie source channel managed by administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "channelId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 100 },
+        "inviteUrl": { "type": "string", "maxLength": 300 },
+        "channelType": { "type": "string", "enum": ["public", "private"] },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "memberCount": { "type": "number" },
+        "lastCheckedAt": { "type": "string", "maxLength": 40 },
+        "botIsAdmin": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "channelId", "channelType", "isActive", "createdAt", "updatedAt"]
     },
     "Referral": {
       "title": "Referral",
@@ -313,6 +339,10 @@
     "/mandatory_channels/{channelId}": {
       "schema": { "$ref": "#/entities/MandatoryChannel" },
       "description": "Mandatory Telegram subscription channels enforced by the bot."
+    },
+    "/movie_channels/{channelId}": {
+      "schema": { "$ref": "#/entities/MovieChannel" },
+      "description": "Public and private Telegram channels storing movie posts (admin-only)."
     },
     "/referrals/{referralId}": {
       "schema": { "$ref": "#/entities/Referral" },

@@ -15,6 +15,11 @@ export interface BotSearchHistoryItem {
   createdAt: string;
 }
 
+export interface ViewingHistoryItem {
+  movieId: string;
+  watchedAt: string;
+}
+
 export interface BotUserRecord {
   telegramId: string;
   chatId: number;
@@ -24,6 +29,7 @@ export interface BotUserRecord {
   language: BotLang;
   hasSelectedLanguage: boolean;
   favoriteMovieIds: string[];
+  viewingHistory?: ViewingHistoryItem[];
   referredBy: string;
   referralCount: number;
   isVerifiedMember: boolean;
@@ -58,10 +64,19 @@ export interface AdminSessionRecord {
   flow:
     | 'add_movie'
     | 'edit_movie'
+    | 'search_movie'
+    | 'add_category'
+    | 'edit_category'
+    | 'add_movie_channel'
+    | 'edit_movie_channel'
     | 'add_channel'
     | 'edit_channel'
     | 'add_admin'
-    | 'broadcast';
+    | 'search_user'
+    | 'broadcast'
+    | 'add_banner'
+    | 'edit_banner'
+    | 'edit_setting';
   step: string;
   data: Record<string, unknown>;
   updatedAt: string;
@@ -375,6 +390,24 @@ export class BotStore {
     });
   }
 
+  public async recordViewingHistory(
+    telegramUserId: number,
+    movieId: string
+  ): Promise<ViewingHistoryItem[]> {
+    const existing = await this.getUser(telegramUserId);
+    if (!existing) return [];
+    const now = new Date().toISOString();
+    const filtered = (existing.viewingHistory || []).filter((item) => item.movieId !== movieId);
+    const next: ViewingHistoryItem[] = [{ movieId, watchedAt: now }, ...filtered].slice(0, 30);
+    await this.saveUser({
+      ...existing,
+      viewingHistory: next,
+      lastSeenAt: now,
+      updatedAt: now,
+    });
+    return next;
+  }
+
   public async incrementSearchCount(telegramUserId: number): Promise<void> {
     const existing = await this.getUser(telegramUserId);
     if (!existing) return;
@@ -574,6 +607,65 @@ export class BotStore {
       premiumUsers,
       activeToday,
     };
+  }
+
+  public async getEnhancedUserStats(): Promise<{
+    totalUsers: number;
+    newUsersToday: number;
+    newUsersThisMonth: number;
+    activeToday: number;
+    verifiedSubscribers: number;
+    totalSearches: number;
+    totalFavorites: number;
+    totalHistoryItems: number;
+  }> {
+    const users = await this.listUsers(5000);
+    const now = new Date();
+    const todayPrefix = now.toISOString().slice(0, 10);
+    const monthPrefix = now.toISOString().slice(0, 7);
+    let newUsersToday = 0;
+    let newUsersThisMonth = 0;
+    let activeToday = 0;
+    let verifiedSubscribers = 0;
+    let totalSearches = 0;
+    let totalFavorites = 0;
+    let totalHistoryItems = 0;
+
+    for (const u of users) {
+      if (u.joinedAt?.startsWith(todayPrefix)) newUsersToday += 1;
+      if (u.joinedAt?.startsWith(monthPrefix)) newUsersThisMonth += 1;
+      if (u.lastSeenAt?.startsWith(todayPrefix)) activeToday += 1;
+      if (u.isVerifiedMember) verifiedSubscribers += 1;
+      totalSearches += u.searchCount || 0;
+      totalFavorites += (u.favoriteMovieIds || []).length;
+      totalHistoryItems += (u.viewingHistory || []).length;
+    }
+
+    return {
+      totalUsers: users.length,
+      newUsersToday,
+      newUsersThisMonth,
+      activeToday,
+      verifiedSubscribers,
+      totalSearches,
+      totalFavorites,
+      totalHistoryItems,
+    };
+  }
+
+  public async searchUsers(query: string): Promise<BotUserRecord[]> {
+    const q = query.trim().toLowerCase().replace(/^@/, '');
+    if (!q) return [];
+    const users = await this.listUsers(2000);
+    return users
+      .filter(
+        (u) =>
+          u.telegramId.includes(q) ||
+          (u.username || '').toLowerCase().includes(q) ||
+          (u.firstName || '').toLowerCase().includes(q) ||
+          (u.lastName || '').toLowerCase().includes(q)
+      )
+      .slice(0, 20);
   }
 
   // ================== PERSISTENT BOT ADMINS ==================

@@ -55,6 +55,9 @@ export interface Movie {
   durationMinutes: number;
   language: string;
   quality?: string;
+  editorialRating?: number;
+  hasValidLink?: boolean;
+  isPrivateChannel?: boolean;
   posterUrl: string;
   telegramChannelId: string;
   telegramMessageId: number;

@@ -779,23 +779,15 @@ function normalizeCommand(text: string): string {
 }
 
 export const FILMPLAYX_WELCOME_CAPTION_UZ = [
-  '🎬 XUSH KELIBSIZ — FILMPLAYX!',
+  '🎬 FILMPLAYX platformasiga xush kelibsiz!',
   '',
-  '🍿 Sevimli filmlaringiz va seriallaringiz olamiga xush kelibsiz!',
+  'Eng sara filmlar bir joyda!',
+  'O‘zingiz yoqtirgan kinoni tanlang va tomosha qilishni boshlang.',
   '',
-  'FILMPLAYX orqali:',
-  '🎥 Eng sara filmlar bilan tanishing.',
-  '🔥 Top kinolarni kashf eting.',
-  '⭐ Sevimli kinolaringizni saqlang.',
-  '',
-  'Barcha imkoniyatlar sodda va qulay tarzda tayyorlangan.',
-  '',
-  '👇 Kinolar olamiga kirish uchun quyidagi tugmani bosing!',
-  '',
-  'FILMPLAYX — Kino olami bir joyda.',
+  '🍿 Yangi kinolar muntazam qo‘shiladi!',
 ].join('\n');
 
-export const FILMPLAYX_LAUNCH_BUTTON_UZ = '🎬 FILMLAR OLAMIGA KIRISH';
+export const FILMPLAYX_LAUNCH_BUTTON_UZ = '🎬 KINOLAR OLAMIGA KIRISH';
 export const FILMPLAYX_ADMIN_BUTTON_UZ = '🔐 Admin panel';
 export const FILMPLAYX_ADMIN_DENIED_UZ = ADMIN_DENIED_TEXT;
 

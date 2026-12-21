@@ -54,6 +54,7 @@ export interface MiniAppSessionUser {
   favoriteMovieIds: string[];
   ratings: Record<string, { stars: number; updatedAt: string }>;
   searchHistory: Array<{ query: string; searchType: 'title' | 'code'; createdAt: string }>;
+  viewingHistory?: Array<{ movieId: string; watchedAt: string }>;
   referralCount: number;
   isVerifiedMember: boolean;
   isPremium: boolean;
