@@ -1,6 +1,7 @@
-import type { BotLang, BotStore, BotUserRecord } from './botStore.ts';
+import type { BotStore, BotUserRecord } from './botStore.ts';
 import {
   ADMIN_DENIED_TEXT,
+  DEFAULT_UZBEK_CATEGORIES,
   handleAdminCallback,
   handleAdminWizardMessage,
   sendAdminHome,
@@ -17,12 +18,19 @@ export interface PublicCatalogMovie {
   releaseYear: number;
   durationMinutes: number;
   language: string;
+  quality?: string;
+  editorialRating?: number;
+  movieChannelDocId?: string;
   categoryIds: string[];
+  posterUrl?: string;
   telegramPostUrl: string;
   telegramVideoFileId?: string;
   deliveryMode?: 'channel_post' | 'bot_video';
   averageRating: number;
+  ratingCount?: number;
   viewsCount: number;
+  telegramOpensCount?: number;
+  createdAt?: string;
 }
 
 export interface PublicCategory {
@@ -53,7 +61,6 @@ export interface InlineButton {
   text: string;
   url?: string;
   callback_data?: string;
-  web_app?: { url: string };
 }
 
 export interface TelegramUpdate {
@@ -84,7 +91,7 @@ export interface TelegramUpdate {
       username?: string;
       language_code?: string;
     };
-    message?: { chat: { id: number }; message_id?: number };
+    message?: { chat: { id: number; type?: string }; message_id?: number };
     data?: string;
   };
   chat_join_request?: {
@@ -117,7 +124,6 @@ export interface TelegramCallResult<T = unknown> {
 
 export interface BotDependencies {
   store: BotStore;
-  appUrl: string;
   botUsername: string;
   isAdminUser?: (telegramUserId: number) => boolean | Promise<boolean>;
   adminDeps?: BotAdminDeps;
@@ -127,11 +133,31 @@ export interface BotDependencies {
     caption: string,
     replyMarkup?: { inline_keyboard: InlineButton[][] }
   ) => Promise<TelegramCallResult>;
+  sendMoviePosterPhoto?: (
+    chatId: number,
+    posterUrl: string,
+    caption: string,
+    replyMarkup?: { inline_keyboard: InlineButton[][] }
+  ) => Promise<TelegramCallResult>;
+  recordMovieWatch?: (telegramUserId: number, movieId: string) => Promise<void>;
   loadMovies: () => Promise<PublicCatalogMovie[]>;
   loadCategories: () => Promise<PublicCategory[]>;
   loadMandatoryChannels: () => Promise<PublicMandatoryChannel[]>;
   log: (level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>) => void;
 }
+
+const MOVIES_PER_PAGE = 8;
+
+export const FILMPLAYX_WELCOME_CAPTION_UZ = [
+  '🎬 FILMPLAYX ga xush kelibsiz!',
+  '',
+  'Eng sara kinolar bir joyda!',
+  'O‘zingizga yoqqan kinoni tanlang va tomosha qilishni boshlang.',
+  '',
+  '🍿 Yoqimli tomosha!',
+].join('\n');
+
+export const FILMPLAYX_ADMIN_DENIED_UZ = ADMIN_DENIED_TEXT;
 
 export function isSafeTelegramUrl(rawUrl: string): boolean {
   try {
@@ -155,98 +181,79 @@ export function isSafeHttpsUrl(rawUrl: string): boolean {
   }
 }
 
-function escapeName(name: string): string {
-  return name.replace(/[\r\n]/g, ' ').trim().slice(0, 60) || 'Viewer';
+export function isStrictTelegramPostUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL((rawUrl || '').trim());
+    if (u.protocol !== 'https:' || (u.hostname !== 't.me' && u.hostname !== 'telegram.me')) {
+      return false;
+    }
+    const seg = u.pathname.split('/').filter(Boolean);
+    if (seg.length === 3 && seg[0] === 'c') {
+      return /^\d{5,20}$/.test(seg[1]) && /^\d+$/.test(seg[2]) && Number(seg[2]) > 0;
+    }
+    if (seg.length === 2) {
+      return /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(seg[0]) && /^\d+$/.test(seg[1]) && Number(seg[1]) > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
-function formatDurationText(minutes: number, lang: BotLang): string {
-  if (!minutes || minutes <= 0) return '—';
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h === 0) return lang === 'uz' ? `${m} daq` : `${m} мин`;
-  if (m === 0) return lang === 'uz' ? `${h} soat` : `${h} ч`;
-  return lang === 'uz' ? `${h} s ${m} daq` : `${h} ч ${m} мин`;
+export function isAdminCommand(text: string): boolean {
+  return /^\/admin(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test((text || '').trim());
 }
 
-function buildLanguageKeyboard(): { inline_keyboard: InlineButton[][] } {
+function parseStartCommand(text: string): { isStart: boolean; referralParam: string } {
+  const match = text.match(/^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+([a-zA-Z0-9_\-]+))?/);
+  if (!match) return { isStart: false, referralParam: '' };
+  const rawParam = match[1] || '';
+  const referralParam = rawParam.startsWith('ref_') ? rawParam.slice(4) : rawParam;
+  return { isStart: true, referralParam };
+}
+
+function buildMainMenuKeyboard(): { inline_keyboard: InlineButton[][] } {
   return {
     inline_keyboard: [
       [
-        { text: "O'zbekcha", callback_data: 'lang_uz' },
-        { text: 'Русский', callback_data: 'lang_ru' },
+        { text: '🎬 Kinolar', callback_data: 'usr:mv_ls:0' },
+        { text: '🔎 Kino qidirish', callback_data: 'usr:srch' },
+      ],
+      [
+        { text: '📂 Kategoriyalar', callback_data: 'usr:cats' },
+        { text: '⭐ Sevimlilar', callback_data: 'usr:favs:0' },
       ],
     ],
   };
 }
 
-function buildMainMenuKeyboard(lang: BotLang, appUrl: string): { inline_keyboard: InlineButton[][] } {
-  const rows: InlineButton[][] = [];
-  if (appUrl && isSafeHttpsUrl(appUrl)) {
-    rows.push([
-      {
-        text: lang === 'uz' ? '🎬 PLAYX KINO NI OCHISH' : '🎬 ОТКРЫТЬ PLAYX KINO',
-        web_app: { url: appUrl },
-      },
-    ]);
-  }
-  rows.push(
-    [
-      { text: lang === 'uz' ? 'Kino qidirish' : 'Поиск фильмов', callback_data: 'menu_search' },
-      { text: lang === 'uz' ? 'Kategoriyalar' : 'Категории', callback_data: 'menu_categories' },
+function buildMovieDetailKeyboard(
+  movieId: string,
+  isFav: boolean,
+  backCallback = 'usr:mv_ls:0'
+): { inline_keyboard: InlineButton[][] } {
+  const safeId = movieId.slice(0, 50);
+  return {
+    inline_keyboard: [
+      [{ text: '🎬 Kinoni ko‘rish', callback_data: `usr:watch:${safeId}` }],
+      [
+        {
+          text: isFav ? '💔 Sevimlilardan o‘chirish' : '⭐ Sevimlilarga qo‘shish',
+          callback_data: `usr:fav_t:${safeId}`,
+        },
+      ],
+      [
+        { text: '⬅️ Orqaga', callback_data: backCallback },
+        { text: '🏠 Bosh menyu', callback_data: 'usr:home' },
+      ],
     ],
-    [
-      { text: lang === 'uz' ? 'Top filmlar' : 'Топ фильмов', callback_data: 'menu_top' },
-      { text: lang === 'uz' ? 'Saralanganlar' : 'Избранное', callback_data: 'menu_favorites' },
-    ],
-    [
-      { text: lang === 'uz' ? 'Premium' : 'Premium', callback_data: 'menu_premium' },
-      { text: lang === 'uz' ? 'Profil' : 'Профиль', callback_data: 'menu_profile' },
-    ],
-    [
-      { text: lang === 'uz' ? 'Tilni oʻzgartirish' : 'Сменить язык', callback_data: 'menu_lang' },
-    ]
-  );
-  return { inline_keyboard: rows };
+  };
 }
 
-function buildBackRow(lang: BotLang, extra?: InlineButton): InlineButton[][] {
-  const row: InlineButton[] = [];
-  if (extra) row.push(extra);
-  row.push({
-    text: lang === 'uz' ? 'Asosiy menyu' : 'Главное меню',
-    callback_data: 'menu_home',
-  });
-  return [row];
-}
-
-function buildWelcomeText(user: BotUserRecord, isNew: boolean, lang: BotLang, hasMiniApp: boolean): string {
-  const name = escapeName(user.firstName);
-  if (lang === 'uz') {
-    const headline = isNew
-      ? `🎬 Assalomu alaykum, ${name}! PLAYX KINO ga xush kelibsiz.`
-      : `🎬 Qaytganingiz bilan, ${name}! PLAYX KINO siz bilan.`;
-    return [
-      headline,
-      '',
-      "O'zbek va Rus tillaridagi saralangan filmlar katalogi — barchasi bitta qulay Telegram Mini App ichida.",
-      '',
-      hasMiniApp
-        ? 'Pastdagi «PLAYX KINO NI OCHISH» tugmasini bosing yoki film kodini (masalan: PX-1001) yuboring:'
-        : 'Film kodini yuboring (masalan: PX-1001), nomini yozing yoki menyudan tanlang:',
-    ].join('\n');
-  }
-  const headline = isNew
-    ? `🎬 Здравствуйте, ${name}! Добро пожаловать в PLAYX KINO.`
-    : `🎬 С возвращением, ${name}! Рады видеть вас в PLAYX KINO.`;
-  return [
-    headline,
-    '',
-    'Премиальный каталог фильмов на узбекском и русском языках — прямо внутри Telegram Mini App.',
-    '',
-    hasMiniApp
-      ? 'Нажмите «ОТКРЫТЬ PLAYX KINO» ниже или отправьте код фильма (например: PX-1001):'
-      : 'Отправьте код фильма (например: PX-1001), название или выберите раздел ниже:',
-  ].join('\n');
+async function loadEffectiveCategories(deps: BotDependencies): Promise<PublicCategory[]> {
+  const list = await deps.loadCategories();
+  if (list.length > 0) return list;
+  return DEFAULT_UZBEK_CATEGORIES.map((c) => ({ ...c }));
 }
 
 export async function checkUserSubscriptions(
@@ -261,13 +268,7 @@ export async function checkUserSubscriptions(
 }> {
   const channels = await deps.loadMandatoryChannels();
   if (channels.length === 0) {
-    return {
-      subscribedAll: true,
-      missing: [],
-      checked: 0,
-      hasPendingRequest: false,
-      configErrors: [],
-    };
+    return { subscribedAll: true, missing: [], checked: 0, hasPendingRequest: false, configErrors: [] };
   }
 
   const missing: MissingMandatoryChannelResult[] = [];
@@ -282,24 +283,14 @@ export async function checkUserSubscriptions(
 
     if (!resp.ok) {
       const desc = resp.description || 'Unknown getChatMember error';
-      deps.log('warn', 'subscription_check_api_error', {
-        channelId: ch.channelId,
-        error: desc,
-      });
-      const isConfigErr =
-        /chat not found|bot is not a member|member list is inaccessible|need administrator|forbidden/i.test(
-          desc
-        );
-      if (isConfigErr) {
-        configErrors.push({ channelId: ch.channelId, error: desc });
-      }
+      deps.log('warn', 'subscription_check_api_error', { channelId: ch.channelId, error: desc });
+      const isConfigErr = /chat not found|bot is not a member|member list is inaccessible|need administrator|forbidden/i.test(desc);
+      if (isConfigErr) configErrors.push({ channelId: ch.channelId, error: desc });
       const isPending =
         typeof deps.store.hasPendingJoinRequest === 'function'
           ? await deps.store.hasPendingJoinRequest(ch.channelId, telegramUserId, ch.username)
           : false;
-      if (isPending) {
-        hasPendingRequest = true;
-      }
+      if (isPending) hasPendingRequest = true;
       missing.push({
         ...ch,
         status: isPending ? 'pending_approval' : isConfigErr ? 'config_error' : 'not_subscribed',
@@ -308,541 +299,336 @@ export async function checkUserSubscriptions(
     }
 
     const status = resp.result?.status;
-    const isMember = status === 'member' || status === 'administrator' || status === 'creator';
-    if (isMember) {
+    if (status === 'member' || status === 'administrator' || status === 'creator') {
       if (typeof deps.store.clearJoinRequest === 'function') {
         await deps.store.clearJoinRequest(ch.channelId, telegramUserId, ch.username).catch(() => {});
       }
       continue;
     }
 
-    // Never treat a pending join request as approved membership!
     const isPending =
       typeof deps.store.hasPendingJoinRequest === 'function'
         ? await deps.store.hasPendingJoinRequest(ch.channelId, telegramUserId, ch.username)
         : false;
-    if (isPending) {
-      hasPendingRequest = true;
-    }
-    missing.push({
-      ...ch,
-      status: isPending ? 'pending_approval' : 'not_subscribed',
-    });
+    if (isPending) hasPendingRequest = true;
+    missing.push({ ...ch, status: isPending ? 'pending_approval' : 'not_subscribed' });
   }
 
   const subscribedAll = missing.length === 0;
   await deps.store.setSubscriptionStatus(telegramUserId, subscribedAll);
-  return {
-    subscribedAll,
-    missing,
-    checked: channels.length,
-    hasPendingRequest,
-    configErrors,
-  };
+  return { subscribedAll, missing, checked: channels.length, hasPendingRequest, configErrors };
 }
 
 function buildSubscriptionPrompt(
-  missing: PublicMandatoryChannel[],
-  lang: BotLang
+  missing: MissingMandatoryChannelResult[],
+  hasPendingRequest: boolean
 ): { text: string; reply_markup: { inline_keyboard: InlineButton[][] } } {
   const rows: InlineButton[][] = [];
   for (const ch of missing) {
     if (isSafeTelegramUrl(ch.inviteUrl)) {
-      rows.push([
-        {
-          text:
-            lang === 'uz'
-              ? `📢 KANALGA A'ZO BO'LISH: ${ch.title}`
-              : `📢 ПОДПИСАТЬСЯ: ${ch.title}`,
-          url: ch.inviteUrl,
-        },
-      ]);
+      rows.push([{ text: `📢 ${ch.title}`.slice(0, 56), url: ch.inviteUrl }]);
     }
   }
-  rows.push([
-    {
-      text: lang === 'uz' ? '✅ OBUNANI TEKSHIRISH' : '✅ ПРОВЕРИТЬ ПОДПИСКУ',
-      callback_data: 'check_sub',
-    },
-  ]);
+  rows.push([{ text: '✅ Obunani tekshirish', callback_data: 'usr:chk_sub' }]);
+  rows.push([{ text: '🏠 Bosh menyu', callback_data: 'usr:home' }]);
 
-  const missingLines = missing.map((ch, idx) => `${idx + 1}. ${ch.title}`);
-
-  const text =
-    lang === 'uz'
-      ? [
-          "🔒 PLAYX KINO Mini App va botdan foydalanish uchun quyidagi majburiy kanallarga a'zo bo'ling:",
-          '',
-          ...missingLines,
-          '',
-          "Barcha kanallarga obuna bo'lgach, «✅ OBUNANI TEKSHIRISH» tugmasini bosing.",
-        ].join('\n')
-      : [
-          '🔒 Чтобы открыть PLAYX KINO Mini App и пользоваться ботом, подпишитесь на обязательные каналы:',
-          '',
-          ...missingLines,
-          '',
-          'После подписки нажмите «✅ ПРОВЕРИТЬ ПОДПИСКУ».',
-        ].join('\n');
+  const lines = missing.map((ch, idx) => `${idx + 1}. ${ch.title}`);
+  const text = hasPendingRequest
+    ? [
+        '⏳ Arizangiz ko‘rib chiqilmoqda. Kanal administratori tasdiqlashini kuting.',
+        '',
+        ...lines,
+      ].join('\n')
+    : [
+        '🔒 Filmni tomosha qilish uchun quyidagi majburiy kanallarga obuna bo‘ling:',
+        '',
+        ...lines,
+        '',
+        'Obuna bo‘lgach, «✅ Obunani tekshirish» tugmasini bosing.',
+      ].join('\n');
 
   return { text, reply_markup: { inline_keyboard: rows } };
 }
 
-function formatMovieCard(
-  m: PublicCatalogMovie,
-  lang: BotLang,
-  isFav: boolean
-): { text: string; reply_markup: { inline_keyboard: InlineButton[][] } } {
-  const title = (lang === 'uz' ? m.titleUz : m.titleRu) || m.titleUz || m.titleRu;
-  const rawDesc = (lang === 'uz' ? m.descriptionUz : m.descriptionRu) || '';
-  const desc = rawDesc.length > 500 ? `${rawDesc.slice(0, 497)}...` : rawDesc;
-  const ratingText = m.averageRating > 0 ? `${m.averageRating.toFixed(1)} / 5` : '—';
-
-  const lines =
-    lang === 'uz'
-      ? [
-          title,
-          '',
-          `Kod: ${m.code}`,
-          `Yil: ${m.releaseYear}`,
-          `Davomiyligi: ${formatDurationText(m.durationMinutes, lang)}`,
-          `Til: ${m.language}`,
-          `Reyting: ${ratingText}`,
-          ...(desc ? ['', desc] : []),
-        ]
-      : [
-          title,
-          '',
-          `Код: ${m.code}`,
-          `Год: ${m.releaseYear}`,
-          `Длительность: ${formatDurationText(m.durationMinutes, lang)}`,
-          `Язык: ${m.language}`,
-          `Рейтинг: ${ratingText}`,
-          ...(desc ? ['', desc] : []),
-        ];
-
-  const rows: InlineButton[][] = [];
-  if (isSafeTelegramUrl(m.telegramPostUrl)) {
-    rows.push([
-      {
-        text: lang === 'uz' ? 'FILMNI TOMOSHA QILISH' : 'СМОТРЕТЬ ФИЛЬМ',
-        url: m.telegramPostUrl,
-      },
-    ]);
+async function sendWelcomeHome(
+  deps: BotDependencies,
+  chatId: number
+): Promise<'photo' | 'text' | 'failed'> {
+  const replyMarkup = buildMainMenuKeyboard();
+  if (deps.sendWelcomePhoto) {
+    const photoResp = await deps.sendWelcomePhoto(chatId, FILMPLAYX_WELCOME_CAPTION_UZ, replyMarkup);
+    if (photoResp.ok) return 'photo';
+    deps.log('warn', 'welcome_photo_fallback_to_text', {
+      chatId,
+      error: photoResp.description || 'sendPhoto failed',
+    });
   }
-  rows.push([
-    {
-      text: isFav
-        ? lang === 'uz'
-          ? 'Saralanganlardan olish'
-          : 'Убрать из избранного'
-        : lang === 'uz'
-        ? 'Saralanganlarga qoʻshish'
-        : 'В избранное',
-      callback_data: isFav ? `fav_rem:${m.id}` : `fav_add:${m.id}`,
-    },
-    {
-      text: lang === 'uz' ? 'Asosiy menyu' : 'Главное меню',
-      callback_data: 'menu_home',
-    },
+  const msgResp = await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text: FILMPLAYX_WELCOME_CAPTION_UZ,
+    reply_markup: replyMarkup,
+  });
+  return msgResp.ok ? 'text' : 'failed';
+}
+
+async function sendMoviesPage(
+  deps: BotDependencies,
+  chatId: number,
+  page: number,
+  options?: { categoryId?: string; searchQuery?: string; favoritesOnly?: boolean; user?: BotUserRecord }
+): Promise<void> {
+  const [allMovies, categories] = await Promise.all([
+    deps.loadMovies(),
+    loadEffectiveCategories(deps),
   ]);
 
-  return {
-    text: lines.join('\n').slice(0, 4000),
-    reply_markup: { inline_keyboard: rows },
-  };
-}
+  let filtered = [...allMovies].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  let heading = '🎬 FILMPLAYX — BARCHA KINOLAR';
+  let navPrefix = 'usr:mv_ls:';
 
-async function sendMainMenu(
-  deps: BotDependencies,
-  chatId: number,
-  user: BotUserRecord,
-  isNew: boolean
-): Promise<void> {
-  const hasMiniApp = Boolean(deps.appUrl && isSafeHttpsUrl(deps.appUrl));
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: buildWelcomeText(user, isNew, user.language, hasMiniApp),
-    reply_markup: buildMainMenuKeyboard(user.language, deps.appUrl),
-  });
-}
-
-async function sendPremiumMenu(
-  deps: BotDependencies,
-  chatId: number,
-  user: BotUserRecord
-): Promise<void> {
-  const lang = user.language;
-  const active = Boolean(
-    user.isPremium && (!user.premiumUntil || new Date(user.premiumUntil).getTime() > Date.now())
-  );
-  const expires = user.premiumUntil ? user.premiumUntil.slice(0, 10) : '';
-  const text =
-    lang === 'uz'
-      ? [
-          '👑 PLAYX KINO PREMIUM',
-          '',
-          active
-            ? `Status: FAOL${expires ? ` (${expires} gacha)` : ''}`
-            : 'Status: Bepul tarif',
-          '',
-          '• Reklamasiz kino katalogi',
-          '• Eksklyuziv Premium filmlar va kategoriyalar',
-          '• Kengaytirilgan saralanganlar limiti',
-          '',
-          "Tariflarni ko'rish uchun PLAYX KINO Mini App ni oching.",
-        ].join('\n')
-      : [
-          '👑 PLAYX KINO PREMIUM',
-          '',
-          active
-            ? `Статус: АКТИВЕН${expires ? ` (до ${expires})` : ''}`
-            : 'Статус: Бесплатный тариф',
-          '',
-          '• Каталог без рекламы',
-          '• Эксклюзивные Premium фильмы и категории',
-          '• Расширенный лимит избранного',
-          '',
-          'Откройте PLAYX KINO Mini App, чтобы выбрать тариф.',
-        ].join('\n');
-
-  const extra =
-    deps.appUrl && isSafeHttpsUrl(deps.appUrl)
-      ? {
-          text: lang === 'uz' ? '🎬 Mini App ni ochish' : '🎬 Открыть Mini App',
-          web_app: { url: deps.appUrl },
-        }
-      : undefined;
-
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text,
-    reply_markup: { inline_keyboard: buildBackRow(lang, extra) },
-  });
-}
-
-async function sendLanguagePicker(
-  deps: BotDependencies,
-  chatId: number,
-  firstName: string,
-  isNew: boolean
-): Promise<void> {
-  const safeName = escapeName(firstName);
-  const text = isNew
-    ? [
-        `Assalomu alaykum, ${safeName}! / Здравствуйте, ${safeName}!`,
-        '',
-        'PLAYX KINO botiga xush kelibsiz.',
-        'Добро пожаловать в бот PLAYX KINO.',
-        '',
-        'Davom etish uchun tilni tanlang / Выберите язык для продолжения:',
-      ].join('\n')
-    : 'Tilni tanlang / Выберите язык:';
-
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text,
-    reply_markup: buildLanguageKeyboard(),
-  });
-}
-
-async function sendCategoriesMenu(
-  deps: BotDependencies,
-  chatId: number,
-  lang: BotLang
-): Promise<void> {
-  const cats = await deps.loadCategories();
-  if (cats.length === 0) {
-    await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text:
-        lang === 'uz'
-          ? 'Kategoriyalar hali kiritilmagan. Keyinroq qayta urinib koʻring.'
-          : 'Категории пока не добавлены. Попробуйте позже.',
-      reply_markup: { inline_keyboard: buildBackRow(lang) },
-    });
-    return;
+  if (options?.favoritesOnly) {
+    const favSet = new Set(options.user?.favoriteMovieIds || []);
+    filtered = filtered.filter((m) => favSet.has(m.id));
+    heading = '⭐ SEVIMLI KINOLARINGIZ';
+    navPrefix = 'usr:favs:';
+  } else if (options?.categoryId) {
+    const cat = categories.find((c) => c.id === options.categoryId || c.slug === options.categoryId);
+    filtered = filtered.filter(
+      (m) => m.categoryIds.includes(options.categoryId!) || (cat ? m.categoryIds.includes(cat.id) : false)
+    );
+    heading = `📂 ${(cat?.nameUz || options.categoryId).toUpperCase()}`;
+    navPrefix = `usr:cat:${options.categoryId}:`;
+  } else if (options?.searchQuery) {
+    const q = options.searchQuery.trim().toLowerCase();
+    filtered = filtered.filter(
+      (m) =>
+        (m.titleUz || '').toLowerCase().includes(q) ||
+        (m.titleRu || '').toLowerCase().includes(q) ||
+        (m.code || '').toLowerCase() === q ||
+        (m.code || '').toLowerCase().includes(q)
+    );
+    heading = `🔎 QIDIRUV: «${options.searchQuery.trim()}»`;
+    navPrefix = 'usr:mv_ls:';
   }
 
-  const rows: InlineButton[][] = [];
-  for (let i = 0; i < cats.length && i < 20; i += 2) {
-    const row: InlineButton[] = [];
-    for (const c of cats.slice(i, i + 2)) {
-      const label = (lang === 'uz' ? c.nameUz : c.nameRu) || c.slug;
-      row.push({ text: label, callback_data: `cat:${c.slug.slice(0, 48)}` });
-    }
-    rows.push(row);
-  }
-  rows.push(...buildBackRow(lang));
-
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: lang === 'uz' ? 'Kategoriyani tanlang:' : 'Выберите категорию:',
-    reply_markup: { inline_keyboard: rows },
-  });
-}
-
-async function sendTopMoviesMenu(
-  deps: BotDependencies,
-  chatId: number,
-  lang: BotLang
-): Promise<void> {
-  const movies = await deps.loadMovies();
-  const top = [...movies]
-    .sort((a, b) => b.averageRating - a.averageRating || b.viewsCount - a.viewsCount)
-    .slice(0, 10);
-
-  if (top.length === 0) {
+  if (filtered.length === 0) {
+    const emptyText = options?.favoritesOnly
+      ? '⭐ Sevimlilar ro‘yxatingiz bo‘sh.\n\nYoqqan film kartochkasida «⭐ Sevimlilarga qo‘shish» tugmasini bosing.'
+      : options?.searchQuery
+      ? `🔎 «${options.searchQuery.trim()}» bo‘yicha film topilmadi.\n\nBoshqa nom yoki film kodini yuborib ko‘ring.`
+      : options?.categoryId
+      ? '📂 Bu kategoriyada hozircha filmlar yo‘q.'
+      : '🎬 Katalogda hozircha filmlar yo‘q.';
     await deps.telegramCall('sendMessage', {
       chat_id: chatId,
-      text:
-        lang === 'uz'
-          ? 'Katalogda hali filmlar mavjud emas.'
-          : 'В каталоге пока нет фильмов.',
-      reply_markup: { inline_keyboard: buildBackRow(lang) },
-    });
-    return;
-  }
-
-  const lines = top.map((m, i) => {
-    const title = lang === 'uz' ? m.titleUz : m.titleRu;
-    const score = m.averageRating > 0 ? `${m.averageRating.toFixed(1)}/5` : '—';
-    return `${i + 1}. ${title} — ${m.code} (${score})`;
-  });
-
-  const rows: InlineButton[][] = top.slice(0, 5).map((m) => [
-    {
-      text: `${m.code} — ${(lang === 'uz' ? m.titleUz : m.titleRu).slice(0, 32)}`,
-      callback_data: `movie:${m.id.slice(0, 48)}`,
-    },
-  ]);
-  rows.push(...buildBackRow(lang));
-
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: [lang === 'uz' ? 'TOP 10 FILMLAR:' : 'ТОП-10 ФИЛЬМОВ:', '', ...lines].join('\n'),
-    reply_markup: { inline_keyboard: rows },
-  });
-}
-
-async function sendFavoritesMenu(
-  deps: BotDependencies,
-  chatId: number,
-  user: BotUserRecord
-): Promise<void> {
-  const lang = user.language;
-  if (user.favoriteMovieIds.length === 0) {
-    await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text:
-        lang === 'uz'
-          ? 'Saralanganlar roʻyxatingiz boʻsh. Film kartochkasidan «Saralanganlarga qoʻshish» tugmasini bosing.'
-          : 'Ваш список избранного пуст. Нажмите «В избранное» в карточке любого фильма.',
+      text: emptyText,
       reply_markup: {
-        inline_keyboard: buildBackRow(lang, {
-          text: lang === 'uz' ? 'Kino qidirish' : 'Поиск фильмов',
-          callback_data: 'menu_search',
-        }),
+        inline_keyboard: [
+          ...(options?.searchQuery ? [[{ text: '🔎 Qayta qidirish', callback_data: 'usr:srch' }]] : []),
+          [
+            { text: '🎬 Kinolar', callback_data: 'usr:mv_ls:0' },
+            { text: '🏠 Bosh menyu', callback_data: 'usr:home' },
+          ],
+        ],
       },
     });
     return;
   }
 
-  const allMovies = await deps.loadMovies();
-  const favMovies = user.favoriteMovieIds
-    .map((id) => allMovies.find((m) => m.id === id))
-    .filter((m): m is PublicCatalogMovie => Boolean(m))
-    .slice(0, 10);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / MOVIES_PER_PAGE));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = filtered.slice(safePage * MOVIES_PER_PAGE, (safePage + 1) * MOVIES_PER_PAGE);
 
-  if (favMovies.length === 0) {
-    await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text:
-        lang === 'uz'
-          ? 'Saqlangan filmlar katalogdan topilmadi.'
-          : 'Сохранённые фильмы не найдены в каталоге.',
-      reply_markup: { inline_keyboard: buildBackRow(lang) },
-    });
-    return;
+  const rows: InlineButton[][] = slice.map((m) => {
+    const ratingStr = m.editorialRating ? ` · ⭐${m.editorialRating}` : '';
+    return [
+      {
+        text: `🎬 ${m.titleUz || m.titleRu} (${m.releaseYear})${ratingStr}`.slice(0, 60),
+        callback_data: `usr:mv:${m.id.slice(0, 50)}`,
+      },
+    ];
+  });
+
+  if (!options?.searchQuery && totalPages > 1) {
+    const navRow: InlineButton[] = [];
+    if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `${navPrefix}${safePage - 1}` });
+    if (safePage < totalPages - 1) navRow.push({ text: 'Keyingi ➡️', callback_data: `${navPrefix}${safePage + 1}` });
+    if (navRow.length > 0) rows.push(navRow);
   }
 
-  const rows: InlineButton[][] = favMovies.map((m) => [
-    {
-      text: `${m.code} — ${(lang === 'uz' ? m.titleUz : m.titleRu).slice(0, 28)}`,
-      callback_data: `movie:${m.id.slice(0, 48)}`,
-    },
-    {
-      text: lang === 'uz' ? 'Oʻchirish' : 'Удалить',
-      callback_data: `fav_rem:${m.id.slice(0, 48)}`,
-    },
+  rows.push([
+    ...(options?.categoryId ? [{ text: '📂 Kategoriyalar', callback_data: 'usr:cats' }] : []),
+    { text: '🏠 Bosh menyu', callback_data: 'usr:home' },
   ]);
-  rows.push(...buildBackRow(lang));
 
   await deps.telegramCall('sendMessage', {
     chat_id: chatId,
-    text:
-      lang === 'uz'
-        ? `Saralangan filmlar (${favMovies.length}):`
-        : `Избранные фильмы (${favMovies.length}):`,
+    text: `${heading}\nTopildi: ${filtered.length} ta | Sahifa: ${safePage + 1}/${totalPages}\n\nKo‘rish uchun filmni tanlang:`,
     reply_markup: { inline_keyboard: rows },
   });
 }
 
-async function sendProfileMenu(
+async function sendMovieDetailCard(
   deps: BotDependencies,
   chatId: number,
-  user: BotUserRecord
-): Promise<void> {
-  const lang = user.language;
-  const cleanBot = deps.botUsername.replace(/^@/, '').trim();
-  const refLine = cleanBot
-    ? `https://t.me/${cleanBot}?start=ref_${user.telegramId}`
-    : deps.appUrl
-    ? `${deps.appUrl.replace(/\/$/, '')}/?ref=${user.telegramId}`
+  userId: number,
+  movieId: string
+): Promise<boolean> {
+  const [movies, categories, user] = await Promise.all([
+    deps.loadMovies(),
+    loadEffectiveCategories(deps),
+    deps.store.getUser(userId),
+  ]);
+  const movie = movies.find((m) => m.id === movieId);
+  if (!movie) {
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      text: '⚠️ Film topilmadi yoki o‘chirilgan.',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🎬 Kinolar', callback_data: 'usr:mv_ls:0' }],
+          [{ text: '🏠 Bosh menyu', callback_data: 'usr:home' }],
+        ],
+      },
+    });
+    return false;
+  }
+
+  const isFav = Boolean(user?.favoriteMovieIds?.includes(movie.id));
+  const genres = movie.categoryIds
+    .map((cid) => categories.find((c) => c.id === cid || c.slug === cid)?.nameUz)
+    .filter(Boolean)
+    .join(', ');
+  const ratingText = movie.editorialRating
+    ? `${movie.editorialRating.toFixed(1)} / 10`
+    : movie.averageRating > 0
+    ? `${movie.averageRating.toFixed(1)} / 5`
+    : '—';
+  const rawDesc = (movie.descriptionUz || movie.descriptionRu || '').trim();
+  const shortDesc = rawDesc.length > 480 ? `${rawDesc.slice(0, 477)}...` : rawDesc;
+
+  const caption = [
+    `🎬 ${movie.titleUz || movie.titleRu}`,
+    '',
+    `📅 Yil: ${movie.releaseYear || '—'}`,
+    `🎭 Janr: ${genres || '—'}`,
+    `🗣 Til: ${movie.language || "O'zbekcha"}`,
+    `⭐ Reyting: ${ratingText}`,
+    movie.code ? `🔖 Kod: ${movie.code}` : '',
+    ...(shortDesc ? ['', shortDesc] : []),
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n')
+    .slice(0, 1020);
+
+  const replyMarkup = buildMovieDetailKeyboard(movie.id, isFav);
+
+  if (movie.posterUrl && deps.sendMoviePosterPhoto) {
+    const r = await deps.sendMoviePosterPhoto(chatId, movie.posterUrl, caption, replyMarkup);
+    if (r.ok) return true;
+  }
+
+  await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text: caption,
+    reply_markup: replyMarkup,
+  });
+  return true;
+}
+
+async function handleWatchMovie(
+  deps: BotDependencies,
+  chatId: number,
+  userId: number,
+  movieId: string
+): Promise<string> {
+  const sub = await checkUserSubscriptions(deps, userId);
+  if (!sub.subscribedAll) {
+    const prompt = buildSubscriptionPrompt(sub.missing, sub.hasPendingRequest);
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      text: prompt.text,
+      reply_markup: prompt.reply_markup,
+    });
+    return 'subscription_required';
+  }
+
+  const movies = await deps.loadMovies();
+  const movie = movies.find((m) => m.id === movieId);
+  if (!movie) {
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      text: '⚠️ Film topilmadi.',
+      reply_markup: { inline_keyboard: [[{ text: '🎬 Kinolar', callback_data: 'usr:mv_ls:0' }]] },
+    });
+    return 'movie_not_found';
+  }
+
+  if (deps.recordMovieWatch) {
+    await deps.recordMovieWatch(userId, movie.id).catch(() => {});
+  } else {
+    await deps.store.recordViewingHistory(userId, movie.id).catch(() => {});
+  }
+
+  if (movie.telegramVideoFileId && movie.deliveryMode === 'bot_video') {
+    const r = await deps.telegramCall('sendVideo', {
+      chat_id: chatId,
+      video: movie.telegramVideoFileId,
+      caption: `🎬 ${movie.titleUz || movie.titleRu} (${movie.releaseYear})`.slice(0, 1020),
+    });
+    if (r.ok) return 'video_sent';
+  }
+
+  if (!isStrictTelegramPostUrl(movie.telegramPostUrl)) {
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      text: '⚠️ Ushbu film uchun to‘g‘ri Telegram kanal post havolasi kiritilmagan.',
+      reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `usr:mv:${movie.id.slice(0, 50)}` }]] },
+    });
+    return 'invalid_movie_url';
+  }
+
+  const isPrivatePost = movie.telegramPostUrl.includes('/c/');
+  const note = isPrivatePost
+    ? '\n\n🔒 Eslatma: Bu film yopiq kanalda joylashgan. Agar post ochilmasa, kanal aʼzosi ekanligingizni tekshiring.'
     : '';
 
-  const text =
-    lang === 'uz'
-      ? [
-          'PROFILINGIZ',
-          '',
-          `Ism: ${escapeName(user.firstName)}`,
-          `Telegram ID: ${user.telegramId}`,
-          `Til: O'zbekcha`,
-          `Saralanganlar: ${user.favoriteMovieIds.length}`,
-          `Qidiruvlar: ${user.searchCount}`,
-          `Taklif qilinganlar: ${user.referralCount}`,
-          `A'zo bo'lgan sana: ${user.joinedAt.slice(0, 10)}`,
-          ...(refLine ? ['', `Referal havola: ${refLine}`] : []),
-        ].join('\n')
-      : [
-          'ВАШ ПРОФИЛЬ',
-          '',
-          `Имя: ${escapeName(user.firstName)}`,
-          `Telegram ID: ${user.telegramId}`,
-          `Язык: Русский`,
-          `Избранное: ${user.favoriteMovieIds.length}`,
-          `Поисков: ${user.searchCount}`,
-          `Приглашено: ${user.referralCount}`,
-          `Дата регистрации: ${user.joinedAt.slice(0, 10)}`,
-          ...(refLine ? ['', `Реферальная ссылка: ${refLine}`] : []),
-        ].join('\n');
-
   await deps.telegramCall('sendMessage', {
     chat_id: chatId,
-    text,
-    reply_markup: {
-      inline_keyboard: buildBackRow(lang, {
-        text: lang === 'uz' ? 'Tilni oʻzgartirish' : 'Сменить язык',
-        callback_data: 'menu_lang',
-      }),
-    },
-  });
-}
-
-async function sendSearchPrompt(
-  deps: BotDependencies,
-  chatId: number,
-  lang: BotLang
-): Promise<void> {
-  const text =
-    lang === 'uz'
-      ? [
-          'KINO QIDIRISH',
-          '',
-          "Istalgan film kodini (masalan: PX-1001) yoki nomining bir qismini shu chatga yuboring.",
-          "Qidiruv O'zbek va Rus tillarida birdek ishlaydi.",
-        ].join('\n')
-      : [
-          'ПОИСК ФИЛЬМОВ',
-          '',
-          'Отправьте код фильма (например: PX-1001) или часть названия прямо в этот чат.',
-          'Поиск работает на узбекском и русском языках.',
-        ].join('\n');
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text,
-    reply_markup: { inline_keyboard: buildBackRow(lang) },
-  });
-}
-
-function parseStartCommand(text: string): { isStart: boolean; referralParam: string } {
-  const match = text.match(/^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+([a-zA-Z0-9_\-]+))?/);
-  if (!match) return { isStart: false, referralParam: '' };
-  const rawParam = match[1] || '';
-  const referralParam = rawParam.startsWith('ref_') ? rawParam.slice(4) : rawParam;
-  return { isStart: true, referralParam };
-}
-
-function normalizeCommand(text: string): string {
-  return text.trim().split(/\s+/)[0].replace(/@[a-zA-Z0-9_]+$/, '').toLowerCase();
-}
-
-export const FILMPLAYX_WELCOME_CAPTION_UZ = [
-  '🎬 FILMPLAYX platformasiga xush kelibsiz!',
-  '',
-  'Eng sara filmlar bir joyda!',
-  'O‘zingiz yoqtirgan kinoni tanlang va tomosha qilishni boshlang.',
-  '',
-  '🍿 Yangi kinolar muntazam qo‘shiladi!',
-].join('\n');
-
-export const FILMPLAYX_LAUNCH_BUTTON_UZ = '🎬 KINOLAR OLAMIGA KIRISH';
-export const FILMPLAYX_ADMIN_BUTTON_UZ = '🔐 Admin panel';
-export const FILMPLAYX_ADMIN_DENIED_UZ = ADMIN_DENIED_TEXT;
-
-export function isAdminCommand(text: string): boolean {
-  return /^\/admin(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test((text || '').trim());
-}
-
-export function buildAdminPanelUrl(appUrl: string): string {
-  if (!appUrl || !isSafeHttpsUrl(appUrl)) return '';
-  try {
-    const u = new URL(appUrl.trim());
-    u.searchParams.set('panel', 'admin');
-    return u.toString();
-  } catch {
-    return '';
-  }
-}
-
-function buildMiniAppLauncher(
-  appUrl: string,
-  options?: { allowWebApp?: boolean }
-): {
-  text: string;
-  reply_markup?: { inline_keyboard: InlineButton[][] };
-} {
-  const allowWebApp = options?.allowWebApp !== false;
-  if (!appUrl || !isSafeHttpsUrl(appUrl)) {
-    return {
-      text: [
-        FILMPLAYX_WELCOME_CAPTION_UZ,
-        '',
-        'Mini App havolasi tez orada faollashtiriladi (serverda HTTPS APP_URL sozlanishi kerak).',
-      ].join('\n'),
-    };
-  }
-
-  if (!allowWebApp) {
-    return {
-      text: FILMPLAYX_WELCOME_CAPTION_UZ,
-    };
-  }
-
-  return {
-    text: FILMPLAYX_WELCOME_CAPTION_UZ,
+    text: `🎬 ${movie.titleUz || movie.titleRu} (${movie.releaseYear})\n\nTomosha qilish uchun pastdagi tugmani bosing:${note}`,
     reply_markup: {
       inline_keyboard: [
+        [{ text: '▶️ Kanalda ochish', url: movie.telegramPostUrl }],
         [
-          {
-            text: FILMPLAYX_LAUNCH_BUTTON_UZ,
-            web_app: { url: appUrl },
-          },
+          { text: '⬅️ Orqaga', callback_data: `usr:mv:${movie.id.slice(0, 50)}` },
+          { text: '🏠 Bosh menyu', callback_data: 'usr:home' },
         ],
       ],
     },
-  };
+  });
+  return 'movie_link_sent';
+}
+
+async function sendCategoriesList(deps: BotDependencies, chatId: number): Promise<void> {
+  const categories = await loadEffectiveCategories(deps);
+  const rows: InlineButton[][] = [];
+  for (let i = 0; i < categories.length; i += 2) {
+    const row: InlineButton[] = [];
+    for (const c of categories.slice(i, i + 2)) {
+      row.push({
+        text: `📂 ${c.nameUz}`.slice(0, 30),
+        callback_data: `usr:cat:${c.id.slice(0, 42)}:0`,
+      });
+    }
+    rows.push(row);
+  }
+  rows.push([{ text: '🏠 Bosh menyu', callback_data: 'usr:home' }]);
+
+  await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text: '📂 KATEGORIYALAR\n\nO‘zingizga yoqqan janrni tanlang:',
+    reply_markup: { inline_keyboard: rows },
+  });
 }
 
 async function sendAdminChatFallback(
@@ -856,48 +642,18 @@ async function sendAdminChatFallback(
   }
   const isAdmin = Boolean(await deps.isAdminUser?.(userId));
   if (!isAdmin) {
-    await deps.telegramCall('sendMessage', {
-      chat_id: chatId,
-      text: FILMPLAYX_ADMIN_DENIED_UZ,
-    });
+    await deps.telegramCall('sendMessage', { chat_id: chatId, text: FILMPLAYX_ADMIN_DENIED_UZ });
     return 'denied';
   }
-  await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: '🔐 FILMPLAYX — Admin panel ishga tushmoqda.',
-  });
+  await deps.telegramCall('sendMessage', { chat_id: chatId, text: '🔐 FILMPLAYX — Admin panel.' });
   return 'sent';
-}
-
-async function sendWelcomeLauncher(
-  deps: BotDependencies,
-  chatId: number,
-  launcher: { text: string; reply_markup?: { inline_keyboard: InlineButton[][] } }
-): Promise<'photo' | 'text' | 'failed'> {
-  if (deps.sendWelcomePhoto) {
-    const photoResp = await deps.sendWelcomePhoto(chatId, launcher.text, launcher.reply_markup);
-    if (photoResp.ok) {
-      return 'photo';
-    }
-    deps.log('warn', 'welcome_photo_fallback_to_text', {
-      chatId,
-      error: photoResp.description || 'sendPhoto failed',
-    });
-  }
-
-  const msgResp = await deps.telegramCall('sendMessage', {
-    chat_id: chatId,
-    text: launcher.text,
-    ...(launcher.reply_markup ? { reply_markup: launcher.reply_markup } : {}),
-  });
-  return msgResp.ok ? 'text' : 'failed';
 }
 
 export async function handleTelegramUpdate(
   deps: BotDependencies,
   update: TelegramUpdate
 ): Promise<{ status: string }> {
-  // 1. Deduplicate Telegram retries by update_id
+  // 1. Deduplicate Telegram retries
   if (typeof update.update_id === 'number') {
     const isFresh = await deps.store.markUpdateProcessed(update.update_id);
     if (!isFresh) {
@@ -907,7 +663,7 @@ export async function handleTelegramUpdate(
   }
 
   try {
-    // 2. Track Telegram join requests (DO NOT auto-approve or grant movie access!)
+    // 2. Track Telegram join requests (never auto-approve)
     if (update.chat_join_request) {
       const jr = update.chat_join_request;
       if (typeof deps.store.recordJoinRequest === 'function') {
@@ -918,43 +674,26 @@ export async function handleTelegramUpdate(
           inviteLink: jr.invite_link?.invite_link,
         });
       }
-      deps.log('info', 'chat_join_request_recorded', {
-        channelId: String(jr.chat.id),
-        userId: jr.from.id,
-      });
       return { status: 'join_request_recorded' };
     }
 
-    // 3. Clear pending join request once Telegram updates membership status
+    // 3. Clear pending join request once status settles
     if (update.chat_member) {
       const cm = update.chat_member;
       const memberStatus = cm.new_chat_member?.status;
       const memberUserId = cm.new_chat_member?.user?.id;
       if (
         memberUserId &&
-        (memberStatus === 'member' ||
-          memberStatus === 'administrator' ||
-          memberStatus === 'creator' ||
-          memberStatus === 'left' ||
-          memberStatus === 'kicked')
+        ['member', 'administrator', 'creator', 'left', 'kicked'].includes(memberStatus)
       ) {
         if (typeof deps.store.clearJoinRequest === 'function') {
-          await deps.store.clearJoinRequest(
-            String(cm.chat.id),
-            memberUserId,
-            cm.chat.username
-          );
+          await deps.store.clearJoinRequest(String(cm.chat.id), memberUserId, cm.chat.username);
         }
-        deps.log('info', 'chat_member_updated', {
-          channelId: String(cm.chat.id),
-          userId: memberUserId,
-          status: memberStatus,
-        });
       }
       return { status: 'chat_member_processed' };
     }
 
-    // 4. Callback query: handle full Telegram Bot Admin Panel callbacks (adm:*) or welcome launcher
+    // 4. Callback queries (admin adm:* and user usr:*)
     if (update.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat.id;
@@ -965,8 +704,8 @@ export async function handleTelegramUpdate(
         return handleAdminCallback(deps.adminDeps, cb);
       }
 
-      await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
       if (!chatId) {
+        await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
         return { status: 'ignored_no_chat' };
       }
 
@@ -979,17 +718,105 @@ export async function handleTelegramUpdate(
         languageCode: cb.from.language_code,
       });
 
+      if (cbData.startsWith('usr:fav_t:')) {
+        const movieId = cbData.slice('usr:fav_t:'.length);
+        const user = await deps.store.getUser(userId);
+        const wasFav = Boolean(user?.favoriteMovieIds?.includes(movieId));
+        if (wasFav) await deps.store.removeFavorite(userId, movieId);
+        else await deps.store.addFavorite(userId, movieId);
+        await deps.telegramCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: wasFav ? 'Sevimlilardan o‘chirildi' : 'Sevimlilarga qo‘shildi ⭐',
+        }).catch(() => {});
+        if (cb.message?.message_id) {
+          await deps.telegramCall('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            reply_markup: buildMovieDetailKeyboard(movieId, !wasFav),
+          }).catch(() => {});
+        }
+        return { status: wasFav ? 'favorite_removed' : 'favorite_added' };
+      }
+
+      await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+
+      if (cbData === 'usr:home') {
+        await deps.store.clearUserSession(userId);
+        await sendWelcomeHome(deps, chatId);
+        return { status: 'home_shown' };
+      }
+      if (cbData === 'usr:srch') {
+        await deps.store.setUserSession(userId, 'search');
+        await deps.telegramCall('sendMessage', {
+          chat_id: chatId,
+          text: '🔎 KINO QIDIRISH\n\nFilm nomini yoki kodini (masalan: PX-1001) yuboring:',
+          reply_markup: { inline_keyboard: [[{ text: '❌ Bekor qilish', callback_data: 'usr:home' }]] },
+        });
+        return { status: 'search_prompt_shown' };
+      }
+      if (cbData === 'usr:cats') {
+        await deps.store.clearUserSession(userId);
+        await sendCategoriesList(deps, chatId);
+        return { status: 'categories_shown' };
+      }
+      if (cbData.startsWith('usr:cat:')) {
+        const rest = cbData.slice('usr:cat:'.length);
+        const sep = rest.lastIndexOf(':');
+        const catId = sep > -1 ? rest.slice(0, sep) : rest;
+        const page = sep > -1 ? Number(rest.slice(sep + 1)) || 0 : 0;
+        await sendMoviesPage(deps, chatId, page, { categoryId: catId });
+        return { status: 'category_movies_shown' };
+      }
+      if (cbData.startsWith('usr:mv_ls:')) {
+        const page = Number(cbData.slice('usr:mv_ls:'.length)) || 0;
+        await sendMoviesPage(deps, chatId, page);
+        return { status: 'movies_list_shown' };
+      }
+      if (cbData.startsWith('usr:favs:')) {
+        const page = Number(cbData.slice('usr:favs:'.length)) || 0;
+        const user = await deps.store.getUser(userId);
+        await sendMoviesPage(deps, chatId, page, { favoritesOnly: true, user: user || undefined });
+        return { status: 'favorites_shown' };
+      }
+      if (cbData.startsWith('usr:mv:')) {
+        const movieId = cbData.slice('usr:mv:'.length);
+        await sendMovieDetailCard(deps, chatId, userId, movieId);
+        return { status: 'movie_detail_shown' };
+      }
+      if (cbData.startsWith('usr:watch:')) {
+        const movieId = cbData.slice('usr:watch:'.length);
+        const res = await handleWatchMovie(deps, chatId, userId, movieId);
+        return { status: res };
+      }
+      if (cbData === 'usr:chk_sub') {
+        const sub = await checkUserSubscriptions(deps, userId);
+        if (sub.subscribedAll) {
+          await deps.telegramCall('sendMessage', {
+            chat_id: chatId,
+            text: '✅ Obuna tasdiqlandi! Endi istalgan filmni tomosha qilishingiz mumkin.',
+            reply_markup: buildMainMenuKeyboard(),
+          });
+          return { status: 'subscription_verified' };
+        }
+        const prompt = buildSubscriptionPrompt(sub.missing, sub.hasPendingRequest);
+        await deps.telegramCall('sendMessage', {
+          chat_id: chatId,
+          text: prompt.text,
+          reply_markup: prompt.reply_markup,
+        });
+        return { status: 'subscription_still_missing' };
+      }
+
       if (cbData === 'open_admin') {
         const adminResult = await sendAdminChatFallback(deps, chatId, userId, 'private');
         return { status: adminResult === 'denied' ? 'admin_denied' : 'admin_panel_shown' };
       }
 
-      const launcher = buildMiniAppLauncher(deps.appUrl, { allowWebApp: true });
-      await sendWelcomeLauncher(deps, chatId, launcher);
-      return { status: 'miniapp_launcher_shown' };
+      await sendWelcomeHome(deps, chatId);
+      return { status: 'home_shown' };
     }
 
-    // 5. Message handling: /admin opens Bot Admin Panel; active wizard intercepts admin input; /start shows welcome launcher
+    // 5. Messages
     const msg = update.message;
     if (!msg?.from) return { status: 'ignored_no_sender' };
 
@@ -999,13 +826,10 @@ export async function handleTelegramUpdate(
     const userId = msg.from.id;
     const rawText = (msg.text || '').trim();
     const isAdminCmd = isAdminCommand(rawText);
-    const startParsed: { isStart: boolean; referralParam?: string } = rawText
-      ? parseStartCommand(rawText)
-      : { isStart: false };
-    const isStartAdminLink =
-      startParsed.isStart && (startParsed.referralParam || '').toLowerCase() === 'admin';
+    const startParsed = rawText ? parseStartCommand(rawText) : { isStart: false, referralParam: '' };
+    const isStartAdminLink = startParsed.isStart && startParsed.referralParam.toLowerCase() === 'admin';
 
-    const { user, isNew } = await deps.store.upsertUserOnActivity({
+    const { isNew } = await deps.store.upsertUserOnActivity({
       telegramUserId: userId,
       chatId,
       firstName: msg.from.first_name,
@@ -1017,40 +841,49 @@ export async function handleTelegramUpdate(
     });
 
     if (isAdminCmd) {
+      await deps.store.clearUserSession(userId);
       const adminResult = await sendAdminChatFallback(deps, chatId, userId, chatType);
       return { status: adminResult === 'denied' ? 'admin_denied' : 'admin_panel_shown' };
     }
 
     if (isStartAdminLink) {
-      const isAllowed = Boolean(await deps.isAdminUser?.(userId));
-      if (isAllowed) {
+      if (await deps.isAdminUser?.(userId)) {
         await sendAdminChatFallback(deps, chatId, userId, chatType);
         return { status: 'admin_panel_shown' };
       }
     }
 
-    // If an admin is currently inside a step-by-step bot wizard (and not typing /start), route message there
-    if (deps.adminDeps && !startParsed.isStart) {
-      const wizard = await handleAdminWizardMessage(deps.adminDeps, msg);
-      if (wizard.handled) {
-        return { status: wizard.status || 'admin_wizard_handled' };
-      }
+    if (startParsed.isStart) {
+      await deps.store.clearUserSession(userId);
+      await deps.store.clearAdminSession(userId);
+      const delivery = await sendWelcomeHome(deps, chatId);
+      deps.log('info', 'bot_start_welcome_sent', { userId, isNew, delivery });
+      return { status: 'start_welcome_shown' };
     }
 
-    const launcher = buildMiniAppLauncher(deps.appUrl, {
-      allowWebApp: isPrivate,
-    });
-    const delivery = await sendWelcomeLauncher(deps, chatId, launcher);
+    // Active admin wizard intercepts admin messages in private chat
+    if (deps.adminDeps) {
+      const wizard = await handleAdminWizardMessage(deps.adminDeps, msg);
+      if (wizard.handled) return { status: wizard.status || 'admin_wizard_handled' };
+    }
 
-    deps.log('info', startParsed.isStart ? 'bot_start_welcome_sent' : 'bot_message_redirected_to_miniapp', {
-      userId,
-      isNew,
-      lang: user.language,
-      chatType: chatType || 'private',
-      delivery,
-    });
+    // User search session OR direct title/code query in private chat
+    if (isPrivate && rawText && !rawText.startsWith('/')) {
+      const userSession = await deps.store.getUserSession(userId);
+      await deps.store.addSearchHistory(
+        userId,
+        rawText,
+        /^PX-\d+/i.test(rawText) ? 'code' : 'title'
+      );
+      if (userSession?.flow === 'search') {
+        await deps.store.clearUserSession(userId);
+      }
+      await sendMoviesPage(deps, chatId, 0, { searchQuery: rawText });
+      return { status: 'movie_search_results_shown' };
+    }
 
-    return { status: startParsed.isStart ? 'start_miniapp_shown' : 'redirected_to_miniapp' };
+    await sendWelcomeHome(deps, chatId);
+    return { status: 'home_shown' };
   } catch (err) {
     deps.log('error', 'update_handler_exception', {
       updateId: update.update_id,
@@ -1058,11 +891,7 @@ export async function handleTelegramUpdate(
     });
     const fallbackChatId = update.message?.chat.id || update.callback_query?.message?.chat.id;
     if (fallbackChatId) {
-      const fallbackIsPrivate = !update.message?.chat.type || update.message.chat.type === 'private';
-      const fallbackLauncher = buildMiniAppLauncher(deps.appUrl, {
-        allowWebApp: fallbackIsPrivate,
-      });
-      await sendWelcomeLauncher(deps, fallbackChatId, fallbackLauncher).catch(() => {});
+      await sendWelcomeHome(deps, fallbackChatId).catch(() => {});
     }
     return { status: 'error' };
   }

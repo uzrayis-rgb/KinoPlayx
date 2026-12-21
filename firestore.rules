@@ -199,7 +199,9 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'title', 'channelId', 'channelType', 'isActive', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'id', 'title', 'channelId', 'username', 'inviteUrl', 'channelType',
-          'categoryId', 'isActive', 'memberCount', 'lastCheckedAt', 'botIsAdmin',
+          'categoryId', 'isActive', 'isDefault', 'isMandatory',
+          'memberCount', 'lastCheckedAt', 'botIsAdmin',
+          'detectedStatus', 'verificationNote',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -210,9 +212,13 @@ service cloud.firestore {
         data.channelType in ['public', 'private'] &&
         isOptionalString(data, 'categoryId', 128) &&
         data.isActive is bool &&
+        (!('isDefault' in data) || data.isDefault is bool) &&
+        (!('isMandatory' in data) || data.isMandatory is bool) &&
         (!('memberCount' in data) || (data.memberCount is number && data.memberCount >= 0)) &&
         isOptionalString(data, 'lastCheckedAt', 40) &&
         (!('botIsAdmin' in data) || data.botIsAdmin is bool) &&
+        isOptionalString(data, 'detectedStatus', 40) &&
+        isOptionalString(data, 'verificationNote', 300) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }

@@ -152,9 +152,13 @@
         "channelType": { "type": "string", "enum": ["public", "private"] },
         "categoryId": { "type": "string", "maxLength": 128 },
         "isActive": { "type": "boolean" },
+        "isDefault": { "type": "boolean" },
+        "isMandatory": { "type": "boolean" },
         "memberCount": { "type": "number" },
         "lastCheckedAt": { "type": "string", "maxLength": 40 },
         "botIsAdmin": { "type": "boolean" },
+        "detectedStatus": { "type": "string", "maxLength": 40 },
+        "verificationNote": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

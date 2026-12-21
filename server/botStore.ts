@@ -67,6 +67,7 @@ export interface AdminSessionRecord {
     | 'search_movie'
     | 'add_category'
     | 'edit_category'
+    | 'connect_channel'
     | 'add_movie_channel'
     | 'edit_movie_channel'
     | 'add_channel'
@@ -82,12 +83,18 @@ export interface AdminSessionRecord {
   updatedAt: string;
 }
 
+export interface UserSessionRecord {
+  flow: 'search';
+  updatedAt: string;
+}
+
 interface PersistedState {
   users: Record<string, BotUserRecord>;
   processedUpdateIds: number[];
   pendingJoinRequests?: Record<string, PendingJoinRequestRecord>;
   botAdmins?: Record<string, BotAdminRecord>;
   adminSessions?: Record<string, AdminSessionRecord>;
+  userSessions?: Record<string, UserSessionRecord>;
 }
 
 const MAX_PROCESSED_IDS = 2000;
@@ -135,6 +142,10 @@ export class BotStore {
           adminSessions:
             parsed.adminSessions && typeof parsed.adminSessions === 'object'
               ? parsed.adminSessions
+              : {},
+          userSessions:
+            parsed.userSessions && typeof parsed.userSessions === 'object'
+              ? parsed.userSessions
               : {},
         };
         for (const id of this.state.processedUpdateIds) {
@@ -799,6 +810,58 @@ export class BotStore {
         await this.firestore.collection('telegram_admin_sessions').doc(key).delete();
       } catch (err) {
         console.error('[PLAYX-BOT] Firestore clearAdminSession error:', (err as Error).message);
+      }
+    }
+  }
+
+  // ================== PERSISTENT USER SESSIONS (e.g. search prompt) ==================
+  public async getUserSession(telegramUserId: number): Promise<UserSessionRecord | null> {
+    const key = String(telegramUserId);
+    if (this.state.userSessions && this.state.userSessions[key]) {
+      return this.state.userSessions[key];
+    }
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore.collection('telegram_user_sessions').doc(key).get();
+        if (snap.exists) {
+          const data = snap.data() as UserSessionRecord;
+          if (!this.state.userSessions) this.state.userSessions = {};
+          this.state.userSessions[key] = data;
+          return data;
+        }
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore getUserSession error:', (err as Error).message);
+      }
+    }
+    return null;
+  }
+
+  public async setUserSession(telegramUserId: number, flow: UserSessionRecord['flow']): Promise<void> {
+    const key = String(telegramUserId);
+    const stamped: UserSessionRecord = { flow, updatedAt: new Date().toISOString() };
+    if (!this.state.userSessions) this.state.userSessions = {};
+    this.state.userSessions[key] = stamped;
+    await this.persistDisk();
+    if (this.firestore) {
+      try {
+        await this.firestore.collection('telegram_user_sessions').doc(key).set(stamped);
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore setUserSession error:', (err as Error).message);
+      }
+    }
+  }
+
+  public async clearUserSession(telegramUserId: number): Promise<void> {
+    const key = String(telegramUserId);
+    if (this.state.userSessions && this.state.userSessions[key]) {
+      delete this.state.userSessions[key];
+      await this.persistDisk();
+    }
+    if (this.firestore) {
+      try {
+        await this.firestore.collection('telegram_user_sessions').doc(key).delete();
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore clearUserSession error:', (err as Error).message);
       }
     }
   }
