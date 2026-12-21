@@ -16,7 +16,7 @@ const STEPS_UZ = [
     num: '02',
     title: 'Server muhitiga maxfiy tokenlarni qo‘shish',
     body: "AI Studio Secrets paneli yoki server .env fayliga quyidagi o'zgaruvchilarni kiriting:",
-    code: `TELEGRAM_BOT_TOKEN=123456:ABC...\nTELEGRAM_BOT_USERNAME=playxkino_bot\nTELEGRAM_WEBHOOK_SECRET=tasodifiy_maxfiy_kalit\nADMIN_EMAIL=uzrayis@gmail.com`,
+    code: `TELEGRAM_BOT_TOKEN=123456:ABC...\nTELEGRAM_BOT_USERNAME=playxkino_bot\nTELEGRAM_WEBHOOK_SECRET=tasodifiy_maxfiy_kalit\nTELEGRAM_MODE=auto\nAPP_URL=https://sizning-servis.onrender.com\nADMIN_EMAIL=uzrayis@gmail.com`,
   },
   {
     num: '03',
@@ -55,7 +55,7 @@ const STEPS_RU = [
     num: '02',
     title: 'Настройка секретов на сервере',
     body: 'Добавьте следующие переменные окружения в панель Secrets или файл .env на сервере:',
-    code: `TELEGRAM_BOT_TOKEN=123456:ABC...\nTELEGRAM_BOT_USERNAME=playxkino_bot\nTELEGRAM_WEBHOOK_SECRET=случайный_секретный_ключ\nADMIN_EMAIL=uzrayis@gmail.com`,
+    code: `TELEGRAM_BOT_TOKEN=123456:ABC...\nTELEGRAM_BOT_USERNAME=playxkino_bot\nTELEGRAM_WEBHOOK_SECRET=random_secret_key_change_me\nTELEGRAM_MODE=auto\nAPP_URL=https://ваш-сервис.onrender.com\nADMIN_EMAIL=uzrayis@gmail.com`,
   },
   {
     num: '03',
