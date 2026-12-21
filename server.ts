@@ -77,28 +77,205 @@ function logBot(level: 'info' | 'warn' | 'error', event: string, meta?: Record<s
 }
 
 // Initialize Firebase Admin Firestore
+type FirestoreAuthMode = 'service-account' | 'adc' | 'unconfigured';
+interface FirestoreDiag {
+  configured: boolean;
+  connected: boolean;
+  mode: FirestoreAuthMode;
+  projectId: string;
+  databaseId: string;
+  errorCode?: string;
+  errorMessage?: string;
+  lastCheckedAt?: string;
+}
+
+const FIRESTORE_DB_ID =
+  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+    ? firebaseConfig.firestoreDatabaseId
+    : '';
+
+function parseServiceAccountFromEnv(): Record<string, unknown> | null {
+  const candidates = [
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    process.env.FIREBASE_ADMIN_CREDENTIALS,
+  ];
+  for (const rawInput of candidates) {
+    let raw = (rawInput || '').trim();
+    if (!raw) continue;
+    // Strip wrapping single/double quotes when pasted from .env/Render UI
+    if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+      raw = raw.slice(1, -1).trim();
+    }
+    // Support base64-encoded service account JSON
+    let jsonText = raw;
+    if (!jsonText.startsWith('{')) {
+      try {
+        const decoded = Buffer.from(raw, 'base64').toString('utf8').trim();
+        if (decoded.startsWith('{')) jsonText = decoded;
+      } catch {
+        // leave as-is to surface parse error below
+      }
+    }
+    try {
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      if (typeof parsed.private_key === 'string') {
+        parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+      }
+      if (parsed.project_id && parsed.client_email && parsed.private_key) {
+        return parsed;
+      }
+      throw new Error('Service account JSON is missing project_id, client_email, or private_key.');
+    } catch (err) {
+      logBot('error', 'firebase_service_account_parse_failed', { error: (err as Error).message });
+      return null;
+    }
+  }
+  return null;
+}
+
 let adminFirestore: Firestore | null = null;
-const rawServiceAccount = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+const firestoreDiag: FirestoreDiag = {
+  configured: false,
+  connected: false,
+  mode: 'unconfigured',
+  projectId: firebaseConfig.projectId,
+  databaseId: FIRESTORE_DB_ID || '(default)',
+};
+
+const parsedServiceAccount = parseServiceAccountFromEnv();
+const hasAdcPath = Boolean((process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
+
 let adminApp;
 if (getApps().length) {
   adminApp = getApp();
-} else if (rawServiceAccount) {
+  if (parsedServiceAccount || hasAdcPath) {
+    adminFirestore = FIRESTORE_DB_ID ? getFirestore(adminApp, FIRESTORE_DB_ID) : getFirestore(adminApp);
+    firestoreDiag.configured = true;
+    firestoreDiag.mode = parsedServiceAccount ? 'service-account' : 'adc';
+  }
+} else if (parsedServiceAccount) {
   try {
-    const parsedCred = JSON.parse(rawServiceAccount) as Record<string, string>;
     adminApp = initializeApp({
-      credential: cert(parsedCred as Parameters<typeof cert>[0]),
+      credential: cert(parsedServiceAccount as Parameters<typeof cert>[0]),
       projectId: firebaseConfig.projectId,
     });
-    adminFirestore = firebaseConfig.firestoreDatabaseId
-      ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
-      : getFirestore(adminApp);
-    logBot('info', 'firebase_admin_firestore_enabled');
+    adminFirestore = FIRESTORE_DB_ID ? getFirestore(adminApp, FIRESTORE_DB_ID) : getFirestore(adminApp);
+    firestoreDiag.configured = true;
+    firestoreDiag.mode = 'service-account';
+    logBot('info', 'firebase_admin_firestore_enabled', {
+      mode: 'service-account',
+      projectId: firebaseConfig.projectId,
+      databaseId: FIRESTORE_DB_ID || '(default)',
+    });
   } catch (err) {
-    logBot('error', 'firebase_service_account_parse_failed', { error: (err as Error).message });
+    firestoreDiag.errorCode = 'INIT_ERROR';
+    firestoreDiag.errorMessage = (err as Error).message;
+    logBot('error', 'firebase_admin_init_failed', { error: (err as Error).message });
     adminApp = initializeApp({ projectId: firebaseConfig.projectId });
+  }
+} else if (hasAdcPath) {
+  try {
+    adminApp = initializeApp({ projectId: firebaseConfig.projectId });
+    adminFirestore = FIRESTORE_DB_ID ? getFirestore(adminApp, FIRESTORE_DB_ID) : getFirestore(adminApp);
+    firestoreDiag.configured = true;
+    firestoreDiag.mode = 'adc';
+    logBot('info', 'firebase_admin_firestore_enabled', {
+      mode: 'adc',
+      projectId: firebaseConfig.projectId,
+      databaseId: FIRESTORE_DB_ID || '(default)',
+    });
+  } catch (err) {
+    firestoreDiag.errorCode = 'INIT_ERROR';
+    firestoreDiag.errorMessage = (err as Error).message;
+    logBot('error', 'firebase_admin_adc_init_failed', { error: (err as Error).message });
+    adminApp = getApps().length ? getApp() : initializeApp({ projectId: firebaseConfig.projectId });
   }
 } else {
   adminApp = initializeApp({ projectId: firebaseConfig.projectId });
+  firestoreDiag.errorCode = 'MISSING_CREDENTIALS';
+  firestoreDiag.errorMessage =
+    'FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS is not configured on this server.';
+  logBot('warn', 'firebase_admin_unconfigured', {
+    projectId: firebaseConfig.projectId,
+    databaseId: FIRESTORE_DB_ID || '(default)',
+  });
+}
+
+function extractFirestoreErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'UNKNOWN';
+  const e = err as { code?: unknown; message?: unknown };
+  const raw = e.code !== undefined ? String(e.code) : '';
+  const msg = typeof e.message === 'string' ? e.message : '';
+  if (raw === '7' || /PERMISSION_DENIED/i.test(msg) || /insufficient permissions/i.test(msg)) return 'PERMISSION_DENIED';
+  if (raw === '5' || /NOT_FOUND/i.test(msg)) return 'NOT_FOUND';
+  if (raw === '8' || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) return 'QUOTA_EXCEEDED';
+  if (raw === '16' || /UNAUTHENTICATED/i.test(msg)) return 'UNAUTHENTICATED';
+  return raw || 'UNKNOWN';
+}
+
+function formatFirestoreWriteError(err: unknown, fallbackUz: string): string {
+  const code = extractFirestoreErrorCode(err);
+  const rawMsg = err instanceof Error ? err.message : String(err || '');
+  firestoreDiag.connected = false;
+  firestoreDiag.errorCode = code;
+  firestoreDiag.errorMessage = rawMsg.slice(0, 240);
+  firestoreDiag.lastCheckedAt = new Date().toISOString();
+
+  if (code === 'PERMISSION_DENIED') {
+    return 'Firestore ruxsat xatosi (PERMISSION_DENIED). Server service account’ga Firestore (roles/datastore.user) ruxsati berilmagan.';
+  }
+  if (code === 'UNAUTHENTICATED') {
+    return 'Firestore autentifikatsiya xatosi (UNAUTHENTICATED). FIREBASE_SERVICE_ACCOUNT_JSON kalitini tekshiring.';
+  }
+  if (code === 'NOT_FOUND') {
+    return `Firestore bazasi topilmadi (NOT_FOUND): ${FIRESTORE_DB_ID || '(default)'}.`;
+  }
+  if (code === 'QUOTA_EXHAUSTED') {
+    return 'Firestore kunlik kvotasi tugadi. Kvota Tinch okeani vaqti bilan yarim tunda yangilanadi.';
+  }
+  return `${fallbackUz} (${code})`;
+}
+
+function getFirestoreUnavailableMessage(): string {
+  if (firestoreDiag.errorCode === 'MISSING_CREDENTIALS') {
+    return 'Firestore Admin sozlanmagan: serverda FIREBASE_SERVICE_ACCOUNT_JSON o‘rnatilmagan.';
+  }
+  if (firestoreDiag.errorCode === 'INIT_ERROR') {
+    return 'Firestore Admin ishga tushmadi: service account JSON noto‘g‘ri.';
+  }
+  return 'Firestore Admin sozlanmagan.';
+}
+
+async function verifyAdminFirestoreConnection(): Promise<void> {
+  if (!adminFirestore) {
+    firestoreDiag.connected = false;
+    firestoreDiag.lastCheckedAt = new Date().toISOString();
+    return;
+  }
+  try {
+    await adminFirestore.collection('admin_settings').doc('global').get();
+    firestoreDiag.connected = true;
+    firestoreDiag.errorCode = undefined;
+    firestoreDiag.errorMessage = undefined;
+    firestoreDiag.lastCheckedAt = new Date().toISOString();
+    logBot('info', 'firebase_admin_connection_verified', {
+      projectId: firebaseConfig.projectId,
+      databaseId: FIRESTORE_DB_ID || '(default)',
+      mode: firestoreDiag.mode,
+    });
+  } catch (err) {
+    const code = extractFirestoreErrorCode(err);
+    firestoreDiag.connected = false;
+    firestoreDiag.errorCode = code;
+    firestoreDiag.errorMessage = (err as Error).message?.slice(0, 240);
+    firestoreDiag.lastCheckedAt = new Date().toISOString();
+    logBot('error', 'firebase_admin_connection_failed', {
+      code,
+      projectId: firebaseConfig.projectId,
+      databaseId: FIRESTORE_DB_ID || '(default)',
+      error: (err as Error).message,
+    });
+  }
 }
 
 const botStore = new BotStore({ firestore: adminFirestore });
@@ -422,28 +599,58 @@ async function fetchPublicCollection(
   maxDocs = 300
 ): Promise<Array<{ id: string; fields: Record<string, FirestoreRestField> }>> {
   const results: Array<{ id: string; fields: Record<string, FirestoreRestField> }> = [];
-  let pageToken = '';
+  const dbId = FIRESTORE_DB_ID || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents:runQuery?key=${firebaseConfig.apiKey}`;
   try {
-    while (results.length < maxDocs) {
-      const pageSize = Math.min(100, maxDocs - results.length);
-      const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-      const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${collectionName}?pageSize=${pageSize}&key=${firebaseConfig.apiKey}${tokenParam}`;
-      const resp = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-      if (!resp.ok) {
-        logBot('error', 'firestore_rest_read_error', { collection: collectionName, status: resp.status });
-        break;
+    // Firestore Enterprise Edition rejects unauthenticated REST GET collection lists with 403,
+    // whereas POST :runQuery enforces `allow list: if true;` properly.
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collectionName }],
+          limit: Math.min(500, Math.max(1, maxDocs)),
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) {
+      logBot('error', 'firestore_rest_read_error', { collection: collectionName, status: resp.status });
+      return results;
+    }
+    const rows = (await resp.json()) as Array<{ document?: FirestoreRestDoc }>;
+    for (const row of rows) {
+      if (row.document) {
+        results.push({ id: extractDocId(row.document), fields: row.document.fields || {} });
       }
-      const data = (await resp.json()) as { documents?: FirestoreRestDoc[]; nextPageToken?: string };
-      for (const d of data.documents || []) {
-        results.push({ id: extractDocId(d), fields: d.fields || {} });
-      }
-      if (!data.nextPageToken) break;
-      pageToken = data.nextPageToken;
     }
   } catch (err) {
     logBot('error', 'firestore_rest_exception', { collection: collectionName, error: (err as Error).message });
   }
   return results;
+}
+
+function asStr(v: unknown, fallback = ''): string {
+  return typeof v === 'string' ? v : fallback;
+}
+
+function asNum(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function asStrArr(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+}
+
+function normalizeChannelKey(channelId: string): string {
+  const c = (channelId || '').trim();
+  if (c.startsWith('@')) return c.toLowerCase();
+  if (/^https?:\/\/(t\.me|telegram\.me)\/([A-Za-z0-9_]+)\/?$/i.test(c)) {
+    const m = c.match(/^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]+)\/?$/i);
+    if (m && m[1]) return `@${m[1].toLowerCase()}`;
+  }
+  return c.toLowerCase();
 }
 
 async function loadBotCatalogMovies(): Promise<Array<PublicCatalogMovie & {
@@ -452,6 +659,56 @@ async function loadBotCatalogMovies(): Promise<Array<PublicCatalogMovie & {
   telegramMessageId: number;
   posterUrl: string;
 }>> {
+  if (adminFirestore) {
+    try {
+      const snap = await adminFirestore.collection('movies').limit(500).get();
+      firestoreDiag.connected = true;
+      firestoreDiag.errorCode = undefined;
+      firestoreDiag.errorMessage = undefined;
+      return snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const titleUz = asStr(data.titleUz);
+          const titleRu = asStr(data.titleRu);
+          const editorialRating = asNum(data.editorialRating);
+          return {
+            id: asStr(data.id) || d.id,
+            code: asStr(data.code),
+            titleUz,
+            titleRu,
+            titleLowerUz: asStr(data.titleLowerUz) || titleUz.toLowerCase(),
+            descriptionUz: asStr(data.descriptionUz),
+            descriptionRu: asStr(data.descriptionRu),
+            releaseYear: asNum(data.releaseYear),
+            durationMinutes: asNum(data.durationMinutes),
+            language: asStr(data.language),
+            quality: asStr(data.quality),
+            editorialRating: editorialRating > 0 ? editorialRating : undefined,
+            movieChannelDocId: asStr(data.movieChannelDocId) || undefined,
+            categoryIds: asStrArr(data.categoryIds),
+            posterUrl: asStr(data.posterUrl),
+            telegramChannelId: asStr(data.telegramChannelId),
+            telegramMessageId: asNum(data.telegramMessageId),
+            telegramPostUrl: asStr(data.telegramPostUrl),
+            telegramVideoFileId: asStr(data.telegramVideoFileId) || undefined,
+            deliveryMode: (asStr(data.deliveryMode) === 'bot_video'
+              ? 'bot_video'
+              : 'channel_post') as 'channel_post' | 'bot_video',
+            averageRating: asNum(data.averageRating),
+            ratingCount: asNum(data.ratingCount),
+            viewsCount: asNum(data.viewsCount),
+            telegramOpensCount: asNum(data.telegramOpensCount),
+            createdAt: asStr(data.createdAt),
+          };
+        })
+        .filter((m) => m.id && (m.titleUz || m.titleRu));
+    } catch (err) {
+      logBot('warn', 'load_movies_admin_fallback_rest', {
+        code: extractFirestoreErrorCode(err),
+        error: (err as Error).message,
+      });
+    }
+  }
   const docs = await fetchPublicCollection('movies', 500);
   return docs
     .map(({ id: docId, fields: f }) => {
@@ -492,6 +749,29 @@ async function loadBotCatalogMovies(): Promise<Array<PublicCatalogMovie & {
 }
 
 async function loadPublicCategories(): Promise<PublicCategory[]> {
+  if (adminFirestore) {
+    try {
+      const snap = await adminFirestore.collection('categories').limit(100).get();
+      return snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            id: asStr(data.id) || d.id,
+            slug: asStr(data.slug) || d.id,
+            nameUz: asStr(data.nameUz),
+            nameRu: asStr(data.nameRu),
+            sortOrder: asNum(data.sortOrder),
+          };
+        })
+        .filter((c) => c.id && (c.nameUz || c.nameRu))
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+    } catch (err) {
+      logBot('warn', 'load_categories_admin_fallback_rest', {
+        code: extractFirestoreErrorCode(err),
+        error: (err as Error).message,
+      });
+    }
+  }
   const docs = await fetchPublicCollection('categories', 100);
   return docs
     .map(({ id: docId, fields: f }) => ({
@@ -543,6 +823,39 @@ async function loadMovieChannelsAdmin(): Promise<MovieChannelRecord[]> {
 async function loadAllMandatoryChannels(): Promise<
   Array<PublicMandatoryChannel & { sortOrder: number; createdAt: string; updatedAt: string }>
 > {
+  if (adminFirestore) {
+    try {
+      const snap = await adminFirestore.collection('mandatory_channels').limit(100).get();
+      return snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const rawType = asStr(data.channelType);
+          const channelType: PublicMandatoryChannel['channelType'] =
+            rawType === 'private' || rawType === 'join_request' || rawType === 'public'
+              ? rawType
+              : 'public';
+          return {
+            id: asStr(data.id) || d.id,
+            title: asStr(data.title),
+            channelId: asStr(data.channelId),
+            username: asStr(data.username) || undefined,
+            inviteUrl: asStr(data.inviteUrl),
+            channelType,
+            isEnabled: Boolean(data.isEnabled),
+            sortOrder: asNum(data.sortOrder),
+            createdAt: asStr(data.createdAt),
+            updatedAt: asStr(data.updatedAt),
+          };
+        })
+        .filter((c) => c.id && c.channelId)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+    } catch (err) {
+      logBot('warn', 'load_mandatory_channels_admin_fallback_rest', {
+        code: extractFirestoreErrorCode(err),
+        error: (err as Error).message,
+      });
+    }
+  }
   const docs = await fetchPublicCollection('mandatory_channels', 100);
   return docs
     .map(({ id: docId, fields: f }) => {
@@ -726,7 +1039,7 @@ const botAdminDeps: BotAdminDeps = {
     }
   },
   updateSettings: async (patch) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const ref = adminFirestore.collection('admin_settings').doc('global');
       const snap = await ref.get();
@@ -745,14 +1058,15 @@ const botAdminDeps: BotAdminDeps = {
         updatedAt: new Date().toISOString(),
       };
       await ref.set(next, { merge: true });
+      firestoreDiag.connected = true;
       return { ok: true, settings: next };
     } catch (err) {
-      logBot('error', 'bot_admin_update_settings_error', { error: (err as Error).message });
-      return { ok: false, error: 'Sozlamalarni saqlab bo‘lmadi.' };
+      logBot('error', 'bot_admin_update_settings_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Sozlamalarni saqlab bo‘lmadi.') };
     }
   },
   saveMovie: async (input) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const existing = await loadBotCatalogMovies();
       const normTitle = input.titleUz.trim().toLowerCase();
@@ -806,37 +1120,40 @@ const botAdminDeps: BotAdminDeps = {
         updatedAt: now,
       };
       await adminFirestore.collection('movies').doc(id).set(movieDoc);
+      firestoreDiag.connected = true;
       return { ok: true, movie: movieDoc };
     } catch (err) {
-      logBot('error', 'bot_admin_save_movie_error', { error: (err as Error).message });
-      return { ok: false, error: 'Filmni bazaga saqlab bo‘lmadi.' };
+      logBot('error', 'bot_admin_save_movie_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Filmni bazaga saqlab bo‘lmadi.') };
     }
   },
   updateMovieField: async (movieId, patch) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const updateObj: Record<string, unknown> = { ...patch, updatedAt: new Date().toISOString() };
       if (typeof patch.titleUz === 'string') updateObj.titleLowerUz = patch.titleUz.toLowerCase();
       if (typeof patch.titleRu === 'string') updateObj.titleLowerRu = patch.titleRu.toLowerCase();
       await adminFirestore.collection('movies').doc(movieId).update(updateObj);
+      firestoreDiag.connected = true;
       return { ok: true };
     } catch (err) {
-      logBot('error', 'bot_admin_update_movie_error', { error: (err as Error).message });
-      return { ok: false, error: 'Filmni yangilab bo‘lmadi.' };
+      logBot('error', 'bot_admin_update_movie_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Filmni yangilab bo‘lmadi.') };
     }
   },
   deleteMovie: async (movieId) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('movies').doc(movieId).delete();
+      firestoreDiag.connected = true;
       return { ok: true };
     } catch (err) {
-      logBot('error', 'bot_admin_delete_movie_error', { error: (err as Error).message });
-      return { ok: false, error: 'Filmni o‘chirib bo‘lmadi.' };
+      logBot('error', 'bot_admin_delete_movie_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Filmni o‘chirib bo‘lmadi.') };
     }
   },
   saveCategory: async (input) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const id = input.id?.trim() || slugifyUz(input.nameUz);
       const ref = adminFirestore.collection('categories').doc(id);
@@ -853,23 +1170,26 @@ const botAdminDeps: BotAdminDeps = {
         updatedAt: now,
       };
       await ref.set(catDoc);
+      firestoreDiag.connected = true;
       return { ok: true, category: catDoc };
     } catch (err) {
-      logBot('error', 'bot_admin_save_category_error', { error: (err as Error).message });
-      return { ok: false, error: 'Kategoriyani saqlab bo‘lmadi.' };
+      logBot('error', 'bot_admin_save_category_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kategoriyani saqlab bo‘lmadi.') };
     }
   },
   deleteCategory: async (categoryId) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('categories').doc(categoryId).delete();
+      firestoreDiag.connected = true;
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: 'Kategoriyani o‘chirib bo‘lmadi.' };
+      logBot('error', 'bot_admin_delete_category_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kategoriyani o‘chirib bo‘lmadi.') };
     }
   },
   seedDefaultCategories: async () => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const existing = await loadPublicCategories();
       const existingIds = new Set(existing.map((c) => c.id));
@@ -890,80 +1210,129 @@ const botAdminDeps: BotAdminDeps = {
         });
         added += 1;
       }
+      firestoreDiag.connected = true;
       return { ok: true, added, total: existing.length + added };
     } catch (err) {
-      return { ok: false, error: 'Kategoriyalarni qo‘shib bo‘lmadi.' };
+      logBot('error', 'bot_admin_seed_categories_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kategoriyalarni qo‘shib bo‘lmadi.') };
     }
   },
   saveChannel: async (input) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
+      const cleanTitle = input.title.trim().slice(0, 120);
+      const cleanChannelId = input.channelId.trim().slice(0, 128);
+      const cleanInviteUrl = input.inviteUrl.trim().slice(0, 300);
+      if (!cleanTitle) return { ok: false, error: 'Kanal nomi bo‘sh bo‘lmasligi kerak.' };
+      if (!cleanChannelId || cleanChannelId.length < 2) return { ok: false, error: 'Kanal ID noto‘g‘ri.' };
+      if (!isSafeTelegramUrl(cleanInviteUrl)) {
+        return { ok: false, error: 'Taklif havolasi https://t.me/... formatida bo‘lishi kerak.' };
+      }
+
+      const isEdit = Boolean(input.id?.trim());
       const id = input.id?.trim() || generateShortDocId('ch');
+      const allSnap = await adminFirestore.collection('mandatory_channels').get();
+      const normKey = normalizeChannelKey(cleanChannelId);
+      const dupDoc = allSnap.docs.find((d) => {
+        if (d.id === id) return false;
+        const data = d.data() as Record<string, unknown>;
+        return normalizeChannelKey(asStr(data.channelId)) === normKey;
+      });
+      if (dupDoc) {
+        const dupTitle = asStr((dupDoc.data() as Record<string, unknown>).title) || cleanChannelId;
+        return { ok: false, error: `Bu majburiy kanal allaqachon mavjud: «${dupTitle}».` };
+      }
+
       const ref = adminFirestore.collection('mandatory_channels').doc(id);
-      const prev = (await ref.get()).data() as Record<string, unknown> | undefined;
+      const prev = isEdit ? ((await ref.get()).data() as Record<string, unknown> | undefined) : undefined;
       const now = new Date().toISOString();
-      const cleanChannelId = input.channelId.trim();
       const username = cleanChannelId.startsWith('@') ? cleanChannelId.slice(1) : undefined;
       const channelDoc = {
         id,
-        title: input.title,
+        title: cleanTitle,
         channelId: cleanChannelId,
-        ...(username ? { username } : {}),
-        inviteUrl: input.inviteUrl.trim(),
+        ...(username ? { username: username.slice(0, 100) } : {}),
+        inviteUrl: cleanInviteUrl,
         channelType: input.channelType,
         isEnabled: typeof input.isEnabled === 'boolean' ? input.isEnabled : true,
-        sortOrder: typeof prev?.sortOrder === 'number' ? prev.sortOrder : 10,
+        sortOrder: typeof prev?.sortOrder === 'number' ? prev.sortOrder : allSnap.size + 1,
         createdAt: typeof prev?.createdAt === 'string' ? prev.createdAt : now,
         updatedAt: now,
       };
       await ref.set(channelDoc);
+      firestoreDiag.connected = true;
       return { ok: true, channel: channelDoc };
     } catch (err) {
-      return { ok: false, error: 'Kanalni saqlab bo‘lmadi.' };
+      logBot('error', 'bot_admin_save_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kanalni saqlab bo‘lmadi.') };
     }
   },
   toggleChannel: async (channelId, isEnabled) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('mandatory_channels').doc(channelId).update({
         isEnabled,
         updatedAt: new Date().toISOString(),
       });
+      firestoreDiag.connected = true;
       return { ok: true };
-    } catch {
-      return { ok: false, error: 'Kanal holatini yangilab bo‘lmadi.' };
+    } catch (err) {
+      logBot('error', 'bot_admin_toggle_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kanal holatini yangilab bo‘lmadi.') };
     }
   },
   deleteChannel: async (channelId) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('mandatory_channels').doc(channelId).delete();
+      firestoreDiag.connected = true;
       return { ok: true };
-    } catch {
-      return { ok: false, error: 'Kanalni o‘chirib bo‘lmadi.' };
+    } catch (err) {
+      logBot('error', 'bot_admin_delete_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kanalni o‘chirib bo‘lmadi.') };
     }
   },
   saveMovieChannel: async (input) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
+      const cleanTitle = input.title.trim().slice(0, 120);
+      const cleanChannelId = input.channelId.trim().slice(0, 128);
+      if (!cleanTitle) return { ok: false, error: 'Kanal nomi bo‘sh bo‘lmasligi kerak.' };
+      if (!cleanChannelId || cleanChannelId.length < 2) return { ok: false, error: 'Kanal ID noto‘g‘ri.' };
+
       const id = input.id?.trim() || generateShortDocId('mch');
+      const allSnap = await adminFirestore.collection('movie_channels').get();
+      const normKey = normalizeChannelKey(cleanChannelId);
+      const normUser = (input.username || '').trim().replace(/^@/, '').toLowerCase();
+      const dupDoc = allSnap.docs.find((d) => {
+        if (d.id === id) return false;
+        const data = d.data() as Record<string, unknown>;
+        const dKey = normalizeChannelKey(asStr(data.channelId));
+        const dUser = asStr(data.username).replace(/^@/, '').toLowerCase();
+        return dKey === normKey || (normUser && dUser && dUser === normUser);
+      });
+      if (dupDoc) {
+        const dupTitle = asStr((dupDoc.data() as Record<string, unknown>).title) || cleanChannelId;
+        return { ok: false, error: `Bu kino kanali allaqachon ulangan: «${dupTitle}».` };
+      }
+
       const ref = adminFirestore.collection('movie_channels').doc(id);
-      const prev = (await ref.get()).data() as Record<string, unknown> | undefined;
+      const prev = allSnap.docs.find((d) => d.id === id)?.data() as Record<string, unknown> | undefined;
       const now = new Date().toISOString();
-      const cleanChannelId = input.channelId.trim();
       const username = input.username || (cleanChannelId.startsWith('@') ? cleanChannelId.slice(1) : undefined);
 
       if (input.isDefault) {
-        const allSnap = await adminFirestore.collection('movie_channels').where('isDefault', '==', true).get();
         for (const d of allSnap.docs) {
-          if (d.id !== id) await d.ref.update({ isDefault: false, updatedAt: now }).catch(() => {});
+          if (d.id !== id && d.data().isDefault) {
+            await d.ref.update({ isDefault: false, updatedAt: now }).catch(() => {});
+          }
         }
       }
 
       const doc: MovieChannelRecord = {
         id,
-        title: input.title.trim().slice(0, 120),
-        channelId: cleanChannelId.slice(0, 128),
+        title: cleanTitle,
+        channelId: cleanChannelId,
         ...(username ? { username: username.slice(0, 100) } : {}),
         ...(input.inviteUrl ? { inviteUrl: input.inviteUrl.trim().slice(0, 300) } : {}),
         channelType: input.channelType === 'private' ? 'private' : 'public',
@@ -980,14 +1349,15 @@ const botAdminDeps: BotAdminDeps = {
         updatedAt: now,
       };
       await ref.set(doc);
+      firestoreDiag.connected = true;
       return { ok: true, channel: doc };
     } catch (err) {
-      logBot('error', 'bot_admin_save_movie_channel_error', { error: (err as Error).message });
-      return { ok: false, error: 'Kino kanalini saqlab bo‘lmadi.' };
+      logBot('error', 'bot_admin_save_movie_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kino kanalini saqlab bo‘lmadi.') };
     }
   },
   setDefaultMovieChannel: async (id) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       const snap = await adminFirestore.collection('movie_channels').get();
       const now = new Date().toISOString();
@@ -1000,27 +1370,33 @@ const botAdminDeps: BotAdminDeps = {
           await d.ref.update({ isDefault: false, updatedAt: now });
         }
       }
+      firestoreDiag.connected = true;
       return found ? { ok: true } : { ok: false, error: 'Kanal topilmadi.' };
     } catch (err) {
-      return { ok: false, error: 'Asosiy kanalni belgilab bo‘lmadi.' };
+      logBot('error', 'bot_admin_set_default_movie_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Asosiy kanalni belgilab bo‘lmadi.') };
     }
   },
   toggleMovieChannel: async (id, isActive) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('movie_channels').doc(id).update({ isActive, updatedAt: new Date().toISOString() });
+      firestoreDiag.connected = true;
       return { ok: true };
-    } catch {
-      return { ok: false, error: 'Kanal holatini yangilab bo‘lmadi.' };
+    } catch (err) {
+      logBot('error', 'bot_admin_toggle_movie_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kanal holatini yangilab bo‘lmadi.') };
     }
   },
   deleteMovieChannel: async (id) => {
-    if (!adminFirestore) return { ok: false, error: 'Firestore Admin sozlanmagan.' };
+    if (!adminFirestore) return { ok: false, error: getFirestoreUnavailableMessage() };
     try {
       await adminFirestore.collection('movie_channels').doc(id).delete();
+      firestoreDiag.connected = true;
       return { ok: true };
-    } catch {
-      return { ok: false, error: 'Kino kanalini o‘chirib bo‘lmadi.' };
+    } catch (err) {
+      logBot('error', 'bot_admin_delete_movie_channel_error', { code: extractFirestoreErrorCode(err), error: (err as Error).message });
+      return { ok: false, error: formatFirestoreWriteError(err, 'Kino kanalini o‘chirib bo‘lmadi.') };
     }
   },
   recordBroadcast: async (input) => {
@@ -1186,7 +1562,7 @@ async function initTelegramBotOnStartup(): Promise<void> {
   }
 }
 
-// Health check
+// Health check (safe, non-secret status only)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
@@ -1196,6 +1572,14 @@ app.get('/api/health', (_req: Request, res: Response) => {
     botMode: activeMode,
     botUsername: activeBotUsername || '',
     storageMode: botStore.getStorageMode(),
+    firestore: {
+      configured: firestoreDiag.configured,
+      connected: firestoreDiag.connected,
+      mode: firestoreDiag.mode,
+      projectId: firestoreDiag.projectId,
+      databaseId: firestoreDiag.databaseId,
+      ...(firestoreDiag.errorCode ? { errorCode: firestoreDiag.errorCode } : {}),
+    },
   });
 });
 
@@ -1277,6 +1661,7 @@ async function startServer() {
 
   httpServer = app.listen(PORT, '0.0.0.0', () => {
     logBot('info', 'server_started', { port: PORT, env: isProd ? 'production' : 'development', storage: botStore.getStorageMode() });
+    void verifyAdminFirestoreConnection();
     void initTelegramBotOnStartup();
   });
 }

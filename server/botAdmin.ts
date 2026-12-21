@@ -2014,7 +2014,13 @@ export async function handleAdminCallback(
     }
     const existingList = await deps.loadMovieChannels();
     const isFirst = existingList.length === 0;
-    const existingMatch = existingList.find((c) => c.channelId === det.channelId);
+    const normDetKey = det.channelId.trim().toLowerCase();
+    const normDetUser = (det.username || '').trim().replace(/^@/, '').toLowerCase();
+    const existingMatch = existingList.find((c) => {
+      if (c.channelId.trim().toLowerCase() === normDetKey) return true;
+      const cu = (c.username || '').trim().replace(/^@/, '').toLowerCase();
+      return Boolean(normDetUser && cu && cu === normDetUser);
+    });
     const saved = await deps.saveMovieChannel({
       id: existingMatch?.id,
       title: det.title,
@@ -2067,7 +2073,15 @@ export async function handleAdminCallback(
     const id = data.slice('adm:mch_tg:'.length);
     const ch = (await deps.loadMovieChannels()).find((c) => c.id === id);
     if (!ch) return { status: 'movie_channel_not_found' };
-    await deps.toggleMovieChannel(id, !ch.isActive);
+    const r = await deps.toggleMovieChannel(id, !ch.isActive);
+    if (!r.ok) {
+      await deps.telegramCall('sendMessage', {
+        chat_id: chatId,
+        text: `⚠️ Holatni yangilab bo‘lmadi: ${r.error}`,
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `adm:mch_vw:${id}`.slice(0, 64) }]] },
+      });
+      return { status: 'movie_channel_toggle_failed' };
+    }
     await sendMovieChannelCard(deps, chatId, id);
     return { status: 'movie_channel_toggled' };
   }
@@ -2076,12 +2090,22 @@ export async function handleAdminCallback(
     const ch = (await deps.loadMovieChannels()).find((c) => c.id === id);
     if (!ch) return { status: 'movie_channel_not_found' };
     const nextMandatory = !ch.isMandatory;
-    await deps.saveMovieChannel({ ...ch, isMandatory: nextMandatory });
+    const mchSaved = await deps.saveMovieChannel({ ...ch, isMandatory: nextMandatory });
+    if (!mchSaved.ok) {
+      await deps.telegramCall('sendMessage', {
+        chat_id: chatId,
+        text: `⚠️ Majburiy holatni saqlab bo‘lmadi: ${mchSaved.error}`,
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `adm:mch_vw:${id}`.slice(0, 64) }]] },
+      });
+      return { status: 'movie_channel_mandatory_failed' };
+    }
     if (ch.inviteUrl && deps.isSafeTelegramUrl(ch.inviteUrl)) {
       const mList = await deps.loadAllChannels();
-      const linked = mList.find((m) => m.channelId === ch.channelId || m.id === `sync_${ch.id}`);
+      const linked = mList.find(
+        (m) => m.channelId.trim().toLowerCase() === ch.channelId.trim().toLowerCase() || m.id === `sync_${ch.id}`
+      );
       if (nextMandatory) {
-        await deps.saveChannel({
+        const syncRes = await deps.saveChannel({
           id: linked?.id || `sync_${ch.id}`.slice(0, 100),
           title: ch.title,
           channelId: ch.channelId,
@@ -2089,8 +2113,20 @@ export async function handleAdminCallback(
           channelType: ch.channelType === 'private' ? 'private' : 'public',
           isEnabled: true,
         });
+        if (!syncRes.ok) {
+          await deps.telegramCall('sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ Majburiy kanallar ro‘yxatiga sinxronlashda xatolik: ${syncRes.error}`,
+          });
+        }
       } else if (linked) {
-        await deps.toggleChannel(linked.id, false);
+        const tRes = await deps.toggleChannel(linked.id, false);
+        if (!tRes.ok) {
+          await deps.telegramCall('sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ Majburiy kanalni o‘chirishda xatolik: ${tRes.error}`,
+          });
+        }
       }
     }
     await sendMovieChannelCard(deps, chatId, id);
@@ -2102,7 +2138,7 @@ export async function handleAdminCallback(
     if (!ch) return { status: 'movie_channel_not_found' };
     const parsed = parseChannelInput(ch.channelId);
     const inspection = await inspectChannelTarget(deps, parsed, ch.inviteUrl);
-    await deps.saveMovieChannel({
+    const saved = await deps.saveMovieChannel({
       ...ch,
       title: inspection.title || ch.title,
       botIsAdmin: inspection.botIsAdmin,
@@ -2111,6 +2147,14 @@ export async function handleAdminCallback(
       verificationNote: inspection.verificationNote.slice(0, 300),
       lastCheckedAt: new Date().toISOString(),
     });
+    if (!saved.ok) {
+      await deps.telegramCall('sendMessage', {
+        chat_id: chatId,
+        text: `⚠️ Tekshiruv natijasini saqlab bo‘lmadi: ${saved.error}`,
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `adm:mch_vw:${id}`.slice(0, 64) }]] },
+      });
+      return { status: 'movie_channel_verify_save_failed' };
+    }
     await sendMovieChannelCard(deps, chatId, id);
     return { status: 'movie_channel_verified' };
   }
@@ -2240,7 +2284,15 @@ export async function handleAdminCallback(
       const target = (await deps.loadAllChannels()).find((c) => c.id === String(session.data.id || ''));
       await deps.store.clearAdminSession(userId);
       if (target) {
-        await deps.saveChannel({ ...target, channelType });
+        const saved = await deps.saveChannel({ ...target, channelType });
+        if (!saved.ok) {
+          await deps.telegramCall('sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ Kanal turini saqlab bo‘lmadi: ${saved.error}`,
+            reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `adm:ch_vw:${target.id}`.slice(0, 64) }]] },
+          });
+          return { status: 'edit_channel_type_failed' };
+        }
         await sendChannelCard(deps, chatId, target.id);
       }
       return { status: 'edit_channel_type_saved' };
@@ -2273,7 +2325,15 @@ export async function handleAdminCallback(
     const id = data.slice('adm:ch_tg:'.length);
     const ch = (await deps.loadAllChannels()).find((c) => c.id === id);
     if (!ch) return { status: 'channel_not_found' };
-    await deps.toggleChannel(id, !ch.isEnabled);
+    const r = await deps.toggleChannel(id, !ch.isEnabled);
+    if (!r.ok) {
+      await deps.telegramCall('sendMessage', {
+        chat_id: chatId,
+        text: `⚠️ Kanal holatini yangilab bo‘lmadi: ${r.error}`,
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Orqaga', callback_data: `adm:ch_vw:${id}`.slice(0, 64) }]] },
+      });
+      return { status: 'channel_toggle_failed' };
+    }
     await sendChannelCard(deps, chatId, id);
     return { status: 'channel_toggled' };
   }
