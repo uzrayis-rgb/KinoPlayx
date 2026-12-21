@@ -8,6 +8,7 @@ export interface Translations {
     categories: string;
     favorites: string;
     top: string;
+    ratings: string;
     premium: string;
     profile: string;
     admin: string;
@@ -215,6 +216,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       categories: 'Kategoriyalar',
       favorites: 'Saralanganlar',
       top: 'Top filmlar',
+      ratings: 'Reytinglar',
       premium: 'Premium',
       profile: 'Profil',
       admin: 'Admin',
@@ -420,6 +422,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       categories: 'Категории',
       favorites: 'Избранное',
       top: 'Топ фильмов',
+      ratings: 'Рейтинги',
       premium: 'Premium',
       profile: 'Профиль',
       admin: 'Админ',

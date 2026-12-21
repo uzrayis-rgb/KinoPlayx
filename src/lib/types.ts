@@ -6,6 +6,7 @@ export type NavSection =
   | 'categories'
   | 'favorites'
   | 'top'
+  | 'ratings'
   | 'premium'
   | 'profile'
   | 'admin'

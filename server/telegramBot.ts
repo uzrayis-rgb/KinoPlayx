@@ -36,6 +36,7 @@ export interface InlineButton {
   text: string;
   url?: string;
   callback_data?: string;
+  web_app?: { url: string };
 }
 
 export interface TelegramUpdate {
@@ -132,7 +133,16 @@ function buildLanguageKeyboard(): { inline_keyboard: InlineButton[][] } {
 }
 
 function buildMainMenuKeyboard(lang: BotLang, appUrl: string): { inline_keyboard: InlineButton[][] } {
-  const rows: InlineButton[][] = [
+  const rows: InlineButton[][] = [];
+  if (appUrl && isSafeHttpsUrl(appUrl)) {
+    rows.push([
+      {
+        text: lang === 'uz' ? '🎬 PLAYX KINO NI OCHISH' : '🎬 ОТКРЫТЬ PLAYX KINO',
+        web_app: { url: appUrl },
+      },
+    ]);
+  }
+  rows.push(
     [
       { text: lang === 'uz' ? 'Kino qidirish' : 'Поиск фильмов', callback_data: 'menu_search' },
       { text: lang === 'uz' ? 'Kategoriyalar' : 'Категории', callback_data: 'menu_categories' },
@@ -142,18 +152,13 @@ function buildMainMenuKeyboard(lang: BotLang, appUrl: string): { inline_keyboard
       { text: lang === 'uz' ? 'Saralanganlar' : 'Избранное', callback_data: 'menu_favorites' },
     ],
     [
+      { text: lang === 'uz' ? 'Premium' : 'Premium', callback_data: 'menu_premium' },
       { text: lang === 'uz' ? 'Profil' : 'Профиль', callback_data: 'menu_profile' },
-      { text: lang === 'uz' ? 'Tilni oʻzgartirish' : 'Сменить язык', callback_data: 'menu_lang' },
     ],
-  ];
-  if (appUrl && isSafeHttpsUrl(appUrl)) {
-    rows.push([
-      {
-        text: lang === 'uz' ? 'PLAYX KINO saytini ochish' : 'Открыть сайт PLAYX KINO',
-        url: appUrl,
-      },
-    ]);
-  }
+    [
+      { text: lang === 'uz' ? 'Tilni oʻzgartirish' : 'Сменить язык', callback_data: 'menu_lang' },
+    ]
+  );
   return { inline_keyboard: rows };
 }
 
@@ -167,29 +172,33 @@ function buildBackRow(lang: BotLang, extra?: InlineButton): InlineButton[][] {
   return [row];
 }
 
-function buildWelcomeText(user: BotUserRecord, isNew: boolean, lang: BotLang): string {
+function buildWelcomeText(user: BotUserRecord, isNew: boolean, lang: BotLang, hasMiniApp: boolean): string {
   const name = escapeName(user.firstName);
   if (lang === 'uz') {
     const headline = isNew
-      ? `Assalomu alaykum, ${name}! PLAYX KINO botiga xush kelibsiz.`
-      : `Qaytganingiz bilan, ${name}! PLAYX KINO siz bilan.`;
+      ? `🎬 Assalomu alaykum, ${name}! PLAYX KINO ga xush kelibsiz.`
+      : `🎬 Qaytganingiz bilan, ${name}! PLAYX KINO siz bilan.`;
     return [
       headline,
       '',
-      "Bu yerda O'zbek va Rus tillaridagi filmlarni kod yoki nomi orqali bir zumda topishingiz mumkin.",
+      "O'zbek va Rus tillaridagi saralangan filmlar katalogi — barchasi bitta qulay Telegram Mini App ichida.",
       '',
-      "Film kodini yuboring (masalan: PX-1001), nomini yozing yoki quyidagi menyudan tanlang:",
+      hasMiniApp
+        ? 'Pastdagi «PLAYX KINO NI OCHISH» tugmasini bosing yoki film kodini (masalan: PX-1001) yuboring:'
+        : 'Film kodini yuboring (masalan: PX-1001), nomini yozing yoki menyudan tanlang:',
     ].join('\n');
   }
   const headline = isNew
-    ? `Здравствуйте, ${name}! Добро пожаловать в PLAYX KINO.`
-    : `С возвращением, ${name}! Рады видеть вас в PLAYX KINO.`;
+    ? `🎬 Здравствуйте, ${name}! Добро пожаловать в PLAYX KINO.`
+    : `🎬 С возвращением, ${name}! Рады видеть вас в PLAYX KINO.`;
   return [
     headline,
     '',
-    'Здесь вы можете мгновенно найти фильмы на узбекском и русском языках по коду или названию.',
+    'Премиальный каталог фильмов на узбекском и русском языках — прямо внутри Telegram Mini App.',
     '',
-    'Отправьте код фильма (например: PX-1001), название или выберите раздел ниже:',
+    hasMiniApp
+      ? 'Нажмите «ОТКРЫТЬ PLAYX KINO» ниже или отправьте код фильма (например: PX-1001):'
+      : 'Отправьте код фильма (например: PX-1001), название или выберите раздел ниже:',
   ].join('\n');
 }
 
@@ -255,7 +264,10 @@ function buildSubscriptionPrompt(
     if (isSafeTelegramUrl(ch.inviteUrl)) {
       rows.push([
         {
-          text: lang === 'uz' ? `Obuna boʻlish: ${ch.title}` : `Подписаться: ${ch.title}`,
+          text:
+            lang === 'uz'
+              ? `📢 KANALGA A'ZO BO'LISH: ${ch.title}`
+              : `📢 ПОДПИСАТЬСЯ: ${ch.title}`,
           url: ch.inviteUrl,
         },
       ]);
@@ -263,22 +275,28 @@ function buildSubscriptionPrompt(
   }
   rows.push([
     {
-      text: lang === 'uz' ? 'Obunani tekshirish' : 'Проверить подписку',
+      text: lang === 'uz' ? '✅ OBUNANI TEKSHIRISH' : '✅ ПРОВЕРИТЬ ПОДПИСКУ',
       callback_data: 'check_sub',
     },
   ]);
 
+  const missingLines = missing.map((ch, idx) => `${idx + 1}. ${ch.title}`);
+
   const text =
     lang === 'uz'
       ? [
-          "PLAYX KINO botidan to'liq foydalanish uchun quyidagi rasmiy kanal(lar)ga a'zo bo'ling.",
+          "🔒 PLAYX KINO Mini App va botdan foydalanish uchun quyidagi majburiy kanallarga a'zo bo'ling:",
           '',
-          "A'zo bo'lgach, «Obunani tekshirish» tugmasini bosing.",
+          ...missingLines,
+          '',
+          "Barcha kanallarga obuna bo'lgach, «✅ OBUNANI TEKSHIRISH» tugmasini bosing.",
         ].join('\n')
       : [
-          'Чтобы пользоваться всеми функциями PLAYX KINO, подпишитесь на обязательные каналы.',
+          '🔒 Чтобы открыть PLAYX KINO Mini App и пользоваться ботом, подпишитесь на обязательные каналы:',
           '',
-          'После подписки нажмите «Проверить подписку».',
+          ...missingLines,
+          '',
+          'После подписки нажмите «✅ ПРОВЕРИТЬ ПОДПИСКУ».',
         ].join('\n');
 
   return { text, reply_markup: { inline_keyboard: rows } };
@@ -355,10 +373,65 @@ async function sendMainMenu(
   user: BotUserRecord,
   isNew: boolean
 ): Promise<void> {
+  const hasMiniApp = Boolean(deps.appUrl && isSafeHttpsUrl(deps.appUrl));
   await deps.telegramCall('sendMessage', {
     chat_id: chatId,
-    text: buildWelcomeText(user, isNew, user.language),
+    text: buildWelcomeText(user, isNew, user.language, hasMiniApp),
     reply_markup: buildMainMenuKeyboard(user.language, deps.appUrl),
+  });
+}
+
+async function sendPremiumMenu(
+  deps: BotDependencies,
+  chatId: number,
+  user: BotUserRecord
+): Promise<void> {
+  const lang = user.language;
+  const active = Boolean(
+    user.isPremium && (!user.premiumUntil || new Date(user.premiumUntil).getTime() > Date.now())
+  );
+  const expires = user.premiumUntil ? user.premiumUntil.slice(0, 10) : '';
+  const text =
+    lang === 'uz'
+      ? [
+          '👑 PLAYX KINO PREMIUM',
+          '',
+          active
+            ? `Status: FAOL${expires ? ` (${expires} gacha)` : ''}`
+            : 'Status: Bepul tarif',
+          '',
+          '• Reklamasiz kino katalogi',
+          '• Eksklyuziv Premium filmlar va kategoriyalar',
+          '• Kengaytirilgan saralanganlar limiti',
+          '',
+          "Tariflarni ko'rish uchun PLAYX KINO Mini App ni oching.",
+        ].join('\n')
+      : [
+          '👑 PLAYX KINO PREMIUM',
+          '',
+          active
+            ? `Статус: АКТИВЕН${expires ? ` (до ${expires})` : ''}`
+            : 'Статус: Бесплатный тариф',
+          '',
+          '• Каталог без рекламы',
+          '• Эксклюзивные Premium фильмы и категории',
+          '• Расширенный лимит избранного',
+          '',
+          'Откройте PLAYX KINO Mini App, чтобы выбрать тариф.',
+        ].join('\n');
+
+  const extra =
+    deps.appUrl && isSafeHttpsUrl(deps.appUrl)
+      ? {
+          text: lang === 'uz' ? '🎬 Mini App ni ochish' : '🎬 Открыть Mini App',
+          web_app: { url: deps.appUrl },
+        }
+      : undefined;
+
+  await deps.telegramCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    reply_markup: { inline_keyboard: buildBackRow(lang, extra) },
   });
 }
 
@@ -743,6 +816,10 @@ export async function handleTelegramUpdate(
         await sendProfileMenu(deps, chatId, user);
         return { status: 'menu_profile' };
       }
+      if (data === 'menu_premium') {
+        await sendPremiumMenu(deps, chatId, user);
+        return { status: 'menu_premium' };
+      }
 
       if (data.startsWith('cat:')) {
         const slug = data.slice(4);
@@ -945,6 +1022,10 @@ export async function handleTelegramUpdate(
     if (cmd === '/profile') {
       await sendProfileMenu(deps, chatId, user);
       return { status: 'cmd_profile' };
+    }
+    if (cmd === '/premium') {
+      await sendPremiumMenu(deps, chatId, user);
+      return { status: 'cmd_premium' };
     }
     if (cmd === '/help') {
       await sendMainMenu(deps, chatId, user, false);

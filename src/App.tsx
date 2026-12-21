@@ -4,10 +4,14 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Grid,
+  Heart,
+  Home,
   Menu,
   Plus,
   Search,
   Shield,
+  User as UserIcon,
   X,
 } from 'lucide-react';
 import { auth, googleProvider, testFirestoreConnection } from './lib/firebase';
@@ -59,7 +63,24 @@ import { MovieCard } from './components/MovieCard';
 import { MovieDetailModal } from './components/MovieDetailModal';
 import { TelegramSetupView } from './components/TelegramSetupView';
 import { AdminDashboard } from './components/AdminDashboard';
-import { FavoritesView, PremiumView, ProfileView, TopMoviesView } from './components/UserViews';
+import {
+  FavoritesView,
+  PremiumView,
+  ProfileView,
+  RatingsView,
+  TopMoviesView,
+} from './components/UserViews';
+import { SubscriptionGate } from './components/SubscriptionGate';
+import {
+  getTelegramInitData,
+  hapticImpact,
+  hapticNotify,
+  initTelegramMiniApp,
+  isInTelegramMiniApp,
+  openTelegramLinkSafe,
+  type MiniAppSessionUser,
+  type MissingMandatoryChannel,
+} from './lib/telegramWebApp';
 
 const PAGE_SIZE = 15;
 
@@ -117,6 +138,16 @@ function PlayxApp() {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const impressionTracked = useRef<Set<string>>(new Set());
 
+  // Telegram Mini App state (populated only when launched inside Telegram)
+  const [inMiniApp, setInMiniApp] = useState(false);
+  const [miniAppChecking, setMiniAppChecking] = useState(false);
+  const [miniAppUser, setMiniAppUser] = useState<MiniAppSessionUser | null>(null);
+  const [miniAppAllowed, setMiniAppAllowed] = useState(true);
+  const [miniAppMissingChannels, setMiniAppMissingChannels] = useState<MissingMandatoryChannel[]>([]);
+  const [miniAppConfigErrors, setMiniAppConfigErrors] = useState(false);
+  const [miniAppError, setMiniAppError] = useState<string | null>(null);
+  const [verifyingSub, setVerifyingSub] = useState(false);
+
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
     window.setTimeout(() => {
@@ -136,9 +167,117 @@ function PlayxApp() {
         void updateUserProfile(userProfile.uid, { language: next });
         setUserProfile((p) => (p ? { ...p, language: next } : p));
       }
+      if (inMiniApp) {
+        const initData = getTelegramInitData();
+        if (initData) {
+          void fetch('/api/miniapp/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData, language: next }),
+          }).catch(() => {});
+        }
+        setMiniAppUser((u) => (u ? { ...u, language: next } : u));
+      }
     },
-    [userProfile]
+    [inMiniApp, userProfile]
   );
+
+  // Initialize Telegram Mini App SDK & perform server-side initData + mandatory subscription verification
+  useEffect(() => {
+    if (!isInTelegramMiniApp()) return;
+    initTelegramMiniApp();
+    setInMiniApp(true);
+    setMiniAppChecking(true);
+    setMiniAppAllowed(false);
+
+    const initData = getTelegramInitData();
+    void fetch('/api/miniapp/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initData }),
+    })
+      .then(async (resp) => {
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          error?: string;
+          user?: MiniAppSessionUser;
+          catalogAllowed?: boolean;
+          subscription?: {
+            subscribedAll: boolean;
+            missing: MissingMandatoryChannel[];
+            hasConfigErrors?: boolean;
+          };
+        };
+        if (!resp.ok || !data.ok || !data.user) {
+          setMiniAppError(data.error || 'Could not verify Telegram Mini App session.');
+          setMiniAppAllowed(false);
+          return;
+        }
+        setMiniAppUser(data.user);
+        setLang(data.user.language);
+        const allowed = Boolean(data.catalogAllowed && data.subscription?.subscribedAll);
+        setMiniAppAllowed(allowed);
+        setMiniAppMissingChannels(data.subscription?.missing || []);
+        setMiniAppConfigErrors(Boolean(data.subscription?.hasConfigErrors));
+      })
+      .catch(() => {
+        setMiniAppError('Network error verifying Telegram subscription. Please retry.');
+        setMiniAppAllowed(false);
+      })
+      .finally(() => {
+        setMiniAppChecking(false);
+      });
+  }, []);
+
+  const handleVerifyMiniAppSub = useCallback(async () => {
+    const initData = getTelegramInitData();
+    if (!initData) return;
+    setVerifyingSub(true);
+    setMiniAppError(null);
+    try {
+      const resp = await fetch('/api/miniapp/verify-subscription', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initData }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        subscribedAll?: boolean;
+        catalogAllowed?: boolean;
+        missing?: MissingMandatoryChannel[];
+        hasConfigErrors?: boolean;
+      };
+      if (!resp.ok || !data.ok) {
+        hapticNotify('error');
+        setMiniAppError(data.error || 'Verification failed. Please try again.');
+        return;
+      }
+      setMiniAppMissingChannels(data.missing || []);
+      setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
+      if (data.subscribedAll && data.catalogAllowed) {
+        hapticNotify('success');
+        setMiniAppAllowed(true);
+        notify(lang === 'uz' ? 'Obuna tasdiqlandi!' : 'Подписка подтверждена!');
+      } else {
+        hapticNotify('warning');
+        setMiniAppError(
+          lang === 'uz'
+            ? "Hali barcha kanallarga a'zo bo'lmagansiz."
+            : 'Вы ещё не подписаны на все обязательные каналы.'
+        );
+      }
+    } catch {
+      hapticNotify('error');
+      setMiniAppError(
+        lang === 'uz'
+          ? 'Tarmoq xatoligi. Qayta urinib koʻring.'
+          : 'Ошибка сети. Попробуйте ещё раз.'
+      );
+    } finally {
+      setVerifyingSub(false);
+    }
+  }, [lang, notify]);
 
   // Capture referral parameter in URL safely
   useEffect(() => {
@@ -260,23 +399,51 @@ function PlayxApp() {
     setActiveNav('home');
   }, []);
 
-  const favoriteIds = useMemo(() => new Set(favorites.map((f) => f.movieId)), [favorites]);
+  const favoriteIds = useMemo(() => {
+    const s = new Set(favorites.map((f) => f.movieId));
+    if (miniAppUser) {
+      for (const id of miniAppUser.favoriteMovieIds) s.add(id);
+    }
+    return s;
+  }, [favorites, miniAppUser]);
+
   const userRatingMap = useMemo(() => {
     const map = new Map<string, Rating>();
-    if (!userProfile) return map;
-    for (const r of ratings) {
-      if (r.userId === userProfile.uid) map.set(r.movieId, r);
+    if (userProfile) {
+      for (const r of ratings) {
+        if (r.userId === userProfile.uid) map.set(r.movieId, r);
+      }
+    }
+    if (miniAppUser?.ratings) {
+      for (const [movieId, entry] of Object.entries(miniAppUser.ratings)) {
+        if (!map.has(movieId)) {
+          map.set(movieId, {
+            id: `tg_${miniAppUser.telegramId}_${movieId}`,
+            userId: miniAppUser.telegramId,
+            movieId,
+            stars: entry.stars,
+            createdAt: entry.updatedAt,
+            updatedAt: entry.updatedAt,
+          });
+        }
+      }
     }
     return map;
-  }, [ratings, userProfile]);
+  }, [ratings, userProfile, miniAppUser]);
 
-  const canAccessPremium = Boolean(userProfile?.isPremium || isAdmin);
+  const userStarsByMovie = useMemo(() => {
+    const map = new Map<string, number>();
+    userRatingMap.forEach((r, movieId) => map.set(movieId, r.stars));
+    return map;
+  }, [userRatingMap]);
+
+  const canAccessPremium = Boolean(userProfile?.isPremium || miniAppUser?.isPremium || isAdmin);
 
   // Active ad (hidden for premium users if enabled in settings)
   const activeAd = useMemo(() => {
-    if (settings.hideAdsForPremium && userProfile?.isPremium) return null;
+    if (settings.hideAdsForPremium && (userProfile?.isPremium || miniAppUser?.isPremium)) return null;
     return ads.find((a) => a.isEnabled) || null;
-  }, [ads, settings.hideAdsForPremium, userProfile?.isPremium]);
+  }, [ads, settings.hideAdsForPremium, userProfile?.isPremium, miniAppUser?.isPremium]);
 
   useEffect(() => {
     if (!activeAd || impressionTracked.current.has(activeAd.id)) return;
@@ -286,6 +453,7 @@ function PlayxApp() {
 
   const handleOpenMovie = useCallback(
     (movie: Movie) => {
+      hapticImpact('light');
       setSelectedMovie(movie);
       void recordMovieEvent(movie.id, 'view');
       setMovies((prev) =>
@@ -297,27 +465,56 @@ function PlayxApp() {
 
   const handleWatchTelegram = useCallback(
     (movie: Movie) => {
-      if (!movie.telegramPostUrl.startsWith('https://t.me/')) {
+      if (!openTelegramLinkSafe(movie.telegramPostUrl)) {
         notify(t.common.error, true);
         return;
       }
+      hapticImpact('medium');
       void recordMovieEvent(movie.id, 'telegram_open');
       setMovies((prev) =>
         prev.map((m) =>
           m.id === movie.id ? { ...m, telegramOpensCount: m.telegramOpensCount + 1 } : m
         )
       );
-      const anchor = document.createElement('a');
-      anchor.href = movie.telegramPostUrl;
-      anchor.target = '_blank';
-      anchor.rel = 'noopener noreferrer';
-      anchor.click();
     },
     [notify, t.common.error]
   );
 
   const handleToggleFavorite = useCallback(
     async (movie: Movie) => {
+      // Mini App path (server-verified initData + subscription check)
+      if (!userProfile && inMiniApp && miniAppUser) {
+        const initData = getTelegramInitData();
+        const isFav = miniAppUser.favoriteMovieIds.includes(movie.id);
+        try {
+          const resp = await fetch('/api/miniapp/favorites', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              initData,
+              movieId: movie.id,
+              action: isFav ? 'remove' : 'add',
+            }),
+          });
+          const data = (await resp.json()) as { ok?: boolean; favoriteMovieIds?: string[]; error?: string };
+          if (resp.status === 403) {
+            setMiniAppAllowed(false);
+            notify(data.error || 'Subscription required', true);
+            return;
+          }
+          if (!resp.ok || !data.ok) {
+            notify(data.error || t.common.error, true);
+            return;
+          }
+          hapticNotify('success');
+          setMiniAppUser((u) => (u ? { ...u, favoriteMovieIds: data.favoriteMovieIds || [] } : u));
+          notify(isFav ? t.movie.favoriteRemoved : t.movie.favoriteAdded);
+        } catch (err) {
+          notify((err as Error).message, true);
+        }
+        return;
+      }
+
       if (!userProfile) {
         notify(t.favorites.signInRequired, true);
         return;
@@ -347,11 +544,36 @@ function PlayxApp() {
         notify((err as Error).message, true);
       }
     },
-    [favoriteIds, favorites.length, notify, settings, t, userProfile]
+    [favoriteIds, favorites.length, inMiniApp, miniAppUser, notify, settings, t, userProfile]
   );
 
   const handleRateMovie = useCallback(
     async (movie: Movie, stars: number) => {
+      if (!userProfile && inMiniApp && miniAppUser) {
+        const initData = getTelegramInitData();
+        try {
+          const resp = await fetch('/api/miniapp/ratings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData, movieId: movie.id, stars }),
+          });
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            ratings?: MiniAppSessionUser['ratings'];
+            error?: string;
+          };
+          if (!resp.ok || !data.ok) {
+            notify(data.error || t.common.error, true);
+            return;
+          }
+          hapticNotify('success');
+          setMiniAppUser((u) => (u ? { ...u, ratings: data.ratings || u.ratings } : u));
+          notify(t.movie.ratingSaved);
+        } catch (err) {
+          notify((err as Error).message, true);
+        }
+        return;
+      }
       if (!userProfile) {
         notify(t.auth.signInPromptTitle, true);
         return;
@@ -368,7 +590,7 @@ function PlayxApp() {
         notify((err as Error).message, true);
       }
     },
-    [notify, t, userProfile]
+    [inMiniApp, miniAppUser, notify, t, userProfile]
   );
 
   const handleShareMovie = useCallback(
@@ -423,9 +645,18 @@ function PlayxApp() {
           mode,
           exactCodeMatch?.id
         ).then((entry) => setSearchHistory((prev) => [entry, ...prev].slice(0, 50)));
+      } else if (inMiniApp) {
+        const initData = getTelegramInitData();
+        if (initData) {
+          void fetch('/api/miniapp/search-history', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData, query: trimmed, searchType: mode }),
+          }).catch(() => {});
+        }
       }
     },
-    [movies, userProfile]
+    [inMiniApp, movies, userProfile]
   );
 
   // Filtered + sorted catalog
@@ -485,6 +716,7 @@ function PlayxApp() {
     { id: 'categories', label: t.nav.categories },
     { id: 'favorites', label: t.nav.favorites },
     { id: 'top', label: t.nav.top },
+    { id: 'ratings', label: t.nav.ratings },
     { id: 'premium', label: t.nav.premium },
   ];
 
@@ -496,8 +728,37 @@ function PlayxApp() {
     { id: 'horror', uz: "Qo'rqinchli", ru: 'Ужасы', img: CINEMA_ARTWORKS.horror },
   ];
 
+  // Enforce mandatory channel subscription lock screen inside Telegram Mini App
+  if (inMiniApp && miniAppChecking) {
+    return (
+      <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6">
+        <div className="font-display text-3xl font-bold tracking-wider">
+          PLAYX <span className="text-[#C81E2B]">KINO</span>
+        </div>
+        <p className="mt-3 text-sm text-[#9A9AA6]">
+          {lang === 'uz' ? 'Obuna holati tekshirilmoqda...' : 'Проверка подписки...'}
+        </p>
+      </div>
+    );
+  }
+
+  if (inMiniApp && !miniAppAllowed) {
+    return (
+      <SubscriptionGate
+        lang={lang}
+        userName={miniAppUser?.firstName}
+        missingChannels={miniAppMissingChannels}
+        verifying={verifyingSub}
+        errorMessage={miniAppError}
+        hasConfigErrors={miniAppConfigErrors}
+        onChangeLang={handleChangeLang}
+        onVerify={() => void handleVerifyMiniAppSub()}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#08080A] text-[#F5F5F7]">
+    <div className="min-h-screen flex flex-col bg-[#08080A] text-[#F5F5F7] pb-16 lg:pb-0">
       {/* Header — clean single-row 3-zone layout */}
       <header className="sticky top-0 z-40 h-16 bg-[#08080A]/90 backdrop-blur-md border-b border-[#26262F]">
         <div className="max-w-[1440px] h-full mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-6">
@@ -1240,6 +1501,7 @@ function PlayxApp() {
             t={t}
             lang={lang}
             user={userProfile}
+            miniAppUser={miniAppUser}
             movies={movies}
             favoriteIds={favoriteIds}
             categories={categories}
@@ -1257,6 +1519,19 @@ function PlayxApp() {
             events={events}
             categories={categories}
             favoriteIds={favoriteIds}
+            onOpenMovie={handleOpenMovie}
+            onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
+          />
+        ) : null}
+
+        {activeNav === 'ratings' ? (
+          <RatingsView
+            t={t}
+            lang={lang}
+            movies={movies}
+            categories={categories}
+            favoriteIds={favoriteIds}
+            userStarsByMovie={userStarsByMovie}
             onOpenMovie={handleOpenMovie}
             onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
           />
@@ -1284,12 +1559,14 @@ function PlayxApp() {
             t={t}
             lang={lang}
             user={userProfile}
-            favoritesCount={favorites.length}
+            miniAppUser={miniAppUser}
+            favoritesCount={favoriteIds.size}
             searchHistory={searchHistory}
             settings={settings}
             onSignIn={() => void handleSignIn()}
             onSignOut={() => void handleSignOut()}
             onChangeLang={handleChangeLang}
+            onNavigate={setActiveNav}
             onSaveProfile={async (patch) => {
               if (!userProfile) return;
               await updateUserProfile(userProfile.uid, patch);
@@ -1328,7 +1605,7 @@ function PlayxApp() {
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-[#26262F] bg-[#0B0B0E] py-10">
+      <footer className="border-t border-[#26262F] bg-[#0B0B0E] pt-10 pb-24 lg:pb-10">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
           <div>
             <div className="font-display text-xl font-bold tracking-wider text-[#F5F5F7]">
@@ -1353,6 +1630,13 @@ function PlayxApp() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveNav('ratings')}
+              className="hover:text-[#F5F5F7] cursor-pointer"
+            >
+              {t.nav.ratings}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveNav('premium')}
               className="hover:text-[#F5F5F7] cursor-pointer"
             >
@@ -1371,6 +1655,43 @@ function PlayxApp() {
           </div>
         </div>
       </footer>
+
+      {/* Mobile & Telegram Mini App Bottom Navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-[#08080A]/95 backdrop-blur-md border-t border-[#26262F] pb-safe"
+      >
+        <div className="grid grid-cols-5 h-14 max-w-xl mx-auto">
+          {(
+            [
+              { id: 'home', label: t.nav.home, Icon: Home },
+              { id: 'movies', label: t.hero.searchBtn, Icon: Search },
+              { id: 'categories', label: t.nav.categories, Icon: Grid },
+              { id: 'favorites', label: t.nav.favorites, Icon: Heart },
+              { id: 'profile', label: t.nav.profile, Icon: UserIcon },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const active = activeNav === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  hapticImpact('light');
+                  setActiveNav(id);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[52px] px-1 text-[10px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  active ? 'text-[#C81E2B]' : 'text-[#9A9AA6] hover:text-[#F5F5F7]'
+                }`}
+              >
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="truncate max-w-full">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {/* Movie Detail Modal */}
       {selectedMovie ? (
@@ -1398,7 +1719,7 @@ function PlayxApp() {
       {toast ? (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-[60] max-w-sm px-4 py-3 rounded-lg border text-sm shadow-2xl ${
+          className={`fixed bottom-20 lg:bottom-5 right-4 lg:right-5 left-4 sm:left-auto z-[60] max-w-sm px-4 py-3 rounded-lg border text-sm shadow-2xl ${
             toast.isError
               ? 'bg-[#2A1014] border-[#C81E2B] text-[#F5F5F7]'
               : 'bg-[#18181F] border-[#D4A84F]/60 text-[#F5F5F7]'

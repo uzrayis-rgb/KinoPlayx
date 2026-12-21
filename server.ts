@@ -12,6 +12,7 @@ import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { BotStore } from './server/botStore.ts';
+import { validateTelegramInitData } from './server/telegramAuth.ts';
 import {
   checkUserSubscriptions,
   handleTelegramUpdate,
@@ -371,10 +372,24 @@ async function configureBotCommands(): Promise<void> {
       { command: 'categories', description: 'Kategoriyalar / Категории' },
       { command: 'top', description: 'Top filmlar / Топ фильмов' },
       { command: 'favorites', description: 'Saralanganlar / Избранное' },
+      { command: 'premium', description: 'Premium obuna / Подписка Premium' },
       { command: 'profile', description: 'Profil / Профиль' },
       { command: 'lang', description: 'Til / Язык' },
     ],
   });
+
+  if (APP_URL && isSafeHttpsUrl(APP_URL)) {
+    const menuResp = await telegramCall('setChatMenuButton', {
+      menu_button: {
+        type: 'web_app',
+        text: 'PLAYX KINO',
+        web_app: { url: APP_URL },
+      },
+    });
+    if (menuResp.ok) {
+      logBot('info', 'miniapp_menu_button_configured', { appUrl: APP_URL });
+    }
+  }
 }
 
 async function runPollingLoop(): Promise<void> {
@@ -563,12 +578,12 @@ app.post('/api/telegram/webhook/setup', rateLimit(10), verifyAdminRequest, async
   res.json({ ok: true, result });
 });
 
-// Admin: verify bot membership/admin rights in a mandatory channel
+// Admin: verify bot membership/admin rights and diagnostics in a mandatory channel
 const verifyChannelSchema = z.object({
   channelId: z.string().min(2).max(128),
 });
 
-app.post('/api/telegram/verify-channel', rateLimit(20), verifyAdminRequest, async (req: AuthedRequest, res: Response) => {
+app.post('/api/telegram/verify-channel', rateLimit(25), verifyAdminRequest, async (req: AuthedRequest, res: Response) => {
   const parsed = verifyChannelSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid channel ID or username.' });
@@ -583,16 +598,317 @@ app.post('/api/telegram/verify-channel', rateLimit(20), verifyAdminRequest, asyn
     res.status(502).json({ error: me.description || 'Could not resolve bot identity.' });
     return;
   }
-  const chatMember = await telegramCall<{ status: string }>('getChatMember', {
-    chat_id: parsed.data.channelId,
-    user_id: me.result.id,
-  });
+  const [chatMember, chatInfo, memberCountResp] = await Promise.all([
+    telegramCall<{ status: string; can_invite_users?: boolean }>('getChatMember', {
+      chat_id: parsed.data.channelId,
+      user_id: me.result.id,
+    }),
+    telegramCall<{ id: number; title?: string; username?: string; type?: string }>('getChat', {
+      chat_id: parsed.data.channelId,
+    }),
+    telegramCall<number>('getChatMemberCount', {
+      chat_id: parsed.data.channelId,
+    }),
+  ]);
   if (!chatMember.ok) {
     res.status(400).json({ ok: false, error: chatMember.description || 'Bot cannot inspect this channel.' });
     return;
   }
   const isAdmin = chatMember.result?.status === 'administrator' || chatMember.result?.status === 'creator';
-  res.json({ ok: true, status: chatMember.result?.status, isAdmin });
+  res.json({
+    ok: true,
+    status: chatMember.result?.status,
+    isAdmin,
+    canInviteUsers: Boolean(chatMember.result?.can_invite_users),
+    chatTitle: chatInfo.ok ? chatInfo.result?.title || '' : '',
+    chatType: chatInfo.ok ? chatInfo.result?.type || '' : '',
+    chatUsername: chatInfo.ok ? chatInfo.result?.username || '' : '',
+    memberCount: memberCountResp.ok && typeof memberCountResp.result === 'number' ? memberCountResp.result : null,
+    checkedAt: new Date().toISOString(),
+  });
+});
+
+// Admin: mandatory subscription & Telegram user statistics
+app.get('/api/telegram/channel-stats', rateLimit(30), verifyAdminRequest, async (_req: AuthedRequest, res: Response) => {
+  try {
+    const [stats, channels] = await Promise.all([
+      botStore.getSubscriptionStats(),
+      loadMandatoryChannels(),
+    ]);
+    res.json({
+      ok: true,
+      ...stats,
+      enabledChannelsCount: channels.length,
+    });
+  } catch (err) {
+    logBot('error', 'channel_stats_failed', { error: (err as Error).message });
+    res.status(500).json({ error: 'Could not compute channel statistics.' });
+  }
+});
+
+// Admin: grant or revoke Premium on a Telegram Mini App user record
+const botPremiumSchema = z.object({
+  telegramUserId: z.number().int().positive(),
+  isPremium: z.boolean(),
+  durationDays: z.number().int().min(1).max(3650).optional(),
+});
+
+app.post('/api/telegram/users/premium', rateLimit(20), verifyAdminRequest, async (req: AuthedRequest, res: Response) => {
+  const parsed = botPremiumSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payload.' });
+    return;
+  }
+  const existing = await botStore.getUser(parsed.data.telegramUserId);
+  if (!existing) {
+    res.status(404).json({ error: 'Telegram user not found.' });
+    return;
+  }
+  let premiumUntil = '';
+  if (parsed.data.isPremium) {
+    const baseMs =
+      existing.premiumUntil && new Date(existing.premiumUntil).getTime() > Date.now()
+        ? new Date(existing.premiumUntil).getTime()
+        : Date.now();
+    const days = parsed.data.durationDays || 30;
+    premiumUntil = new Date(baseMs + days * 86_400_000).toISOString();
+  }
+  const updated = await botStore.setPremiumStatus(
+    parsed.data.telegramUserId,
+    parsed.data.isPremium,
+    premiumUntil
+  );
+  res.json({ ok: true, user: updated });
+});
+
+// ================== TELEGRAM MINI APP SECURE API ==================
+const miniAppInitSchema = z.object({
+  initData: z.string().min(1).max(8192),
+});
+
+function formatPublicMiniAppUser(user: NonNullable<Awaited<ReturnType<BotStore['getUser']>>>) {
+  return {
+    telegramId: user.telegramId,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    username: user.username,
+    language: user.language,
+    hasSelectedLanguage: user.hasSelectedLanguage,
+    favoriteMovieIds: user.favoriteMovieIds,
+    ratings: user.ratings || {},
+    searchHistory: user.searchHistory || [],
+    referralCount: user.referralCount,
+    isVerifiedMember: user.isVerifiedMember,
+    isPremium: Boolean(
+      user.isPremium && (!user.premiumUntil || new Date(user.premiumUntil).getTime() > Date.now())
+    ),
+    premiumUntil: user.premiumUntil || '',
+    joinedAt: user.joinedAt,
+  };
+}
+
+// 1. Authenticate Telegram Mini App session + register user + check mandatory subscriptions
+app.post('/api/miniapp/session', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppInitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Missing Telegram initData.' });
+    return;
+  }
+  if (!TELEGRAM_BOT_TOKEN) {
+    res.status(503).json({
+      ok: false,
+      error: 'TELEGRAM_BOT_TOKEN is not configured on the server.',
+    });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    logBot('warn', 'miniapp_initdata_rejected', { reason: verified.error });
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+
+  try {
+    const { user, isNew } = await botStore.upsertUserOnActivity({
+      telegramUserId: verified.user.id,
+      chatId: verified.user.id,
+      firstName: verified.user.first_name,
+      lastName: verified.user.last_name,
+      username: verified.user.username,
+      languageCode: verified.user.language_code,
+      referralParam: verified.startParam?.startsWith('ref_')
+        ? verified.startParam.slice(4)
+        : verified.startParam,
+    });
+
+    const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+    const refreshed = (await botStore.getUser(verified.user.id)) || user;
+
+    logBot('info', 'miniapp_session_verified', {
+      userId: verified.user.id,
+      isNew,
+      subscribedAll: sub.subscribedAll,
+      missingCount: sub.missing.length,
+    });
+
+    res.json({
+      ok: true,
+      isNew,
+      user: formatPublicMiniAppUser(refreshed),
+      subscription: {
+        subscribedAll: sub.subscribedAll,
+        missing: sub.missing.map((ch) => ({
+          id: ch.id,
+          title: ch.title,
+          channelId: ch.channelId,
+          inviteUrl: ch.inviteUrl,
+        })),
+        checked: sub.checked,
+        hasConfigErrors: sub.configErrors.length > 0,
+      },
+      catalogAllowed: sub.subscribedAll,
+    });
+  } catch (err) {
+    logBot('error', 'miniapp_session_error', { error: (err as Error).message });
+    res.status(502).json({ ok: false, error: 'Temporary error verifying Telegram session.' });
+  }
+});
+
+// 2. Re-verify mandatory channel subscriptions (server-side live getChatMember)
+app.post('/api/miniapp/verify-subscription', rateLimit(40), async (req: Request, res: Response) => {
+  const parsed = miniAppInitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Missing Telegram initData.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  try {
+    const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+    res.json({
+      ok: true,
+      subscribedAll: sub.subscribedAll,
+      missing: sub.missing.map((ch) => ({
+        id: ch.id,
+        title: ch.title,
+        channelId: ch.channelId,
+        inviteUrl: ch.inviteUrl,
+      })),
+      checked: sub.checked,
+      hasConfigErrors: sub.configErrors.length > 0,
+      catalogAllowed: sub.subscribedAll,
+    });
+  } catch (err) {
+    logBot('error', 'miniapp_sub_check_error', { error: (err as Error).message });
+    res.status(502).json({ ok: false, error: 'Could not verify subscriptions right now.' });
+  }
+});
+
+// 3. Persist Mini App language preference
+const miniAppProfileSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  language: z.enum(['uz', 'ru']),
+});
+
+app.post('/api/miniapp/profile', rateLimit(40), async (req: Request, res: Response) => {
+  const parsed = miniAppProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid profile update.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  const updated = await botStore.setLanguage(verified.user.id, parsed.data.language);
+  res.json({ ok: true, user: updated ? formatPublicMiniAppUser(updated) : null });
+});
+
+// 4. Add/remove favorite movie (requires valid initData + active subscription)
+const miniAppFavSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  movieId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  action: z.enum(['add', 'remove']),
+});
+
+app.post('/api/miniapp/favorites', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppFavSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid favorite payload.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+  if (!sub.subscribedAll) {
+    res.status(403).json({ ok: false, error: 'Mandatory channel subscription required.' });
+    return;
+  }
+  const updated =
+    parsed.data.action === 'add'
+      ? await botStore.addFavorite(verified.user.id, parsed.data.movieId)
+      : await botStore.removeFavorite(verified.user.id, parsed.data.movieId);
+  res.json({ ok: true, favoriteMovieIds: updated?.favoriteMovieIds || [] });
+});
+
+// 5. Submit 1-5 star movie rating from Mini App (requires valid initData + active subscription)
+const miniAppRatingSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  movieId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  stars: z.number().int().min(1).max(5),
+});
+
+app.post('/api/miniapp/ratings', rateLimit(40), async (req: Request, res: Response) => {
+  const parsed = miniAppRatingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid rating payload.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+  if (!sub.subscribedAll) {
+    res.status(403).json({ ok: false, error: 'Mandatory channel subscription required.' });
+    return;
+  }
+  const updated = await botStore.setUserRating(
+    verified.user.id,
+    parsed.data.movieId,
+    parsed.data.stars
+  );
+  res.json({ ok: true, ratings: updated?.ratings || {} });
+});
+
+// 6. Save Mini App search history entry
+const miniAppSearchSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  query: z.string().min(1).max(120),
+  searchType: z.enum(['title', 'code']),
+});
+
+app.post('/api/miniapp/search-history', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppSearchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid search history entry.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  await botStore.addSearchHistory(verified.user.id, parsed.data.query, parsed.data.searchType);
+  res.json({ ok: true });
 });
 
 // Subscription check endpoint (real Telegram getChatMember)

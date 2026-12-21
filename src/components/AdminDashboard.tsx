@@ -110,12 +110,49 @@ interface AdminDashboardProps {
 
 interface BotStatusResponse {
   configured: boolean;
+  mode?: string;
+  storageMode?: string;
+  registeredBotUsers?: number;
   webhookSecretConfigured?: boolean;
+  webhookSecretNormalized?: boolean;
   bot?: { id: number; username: string; first_name: string } | null;
   botError?: string | null;
   webhook?: { url: string; pending_update_count: number; last_error_message?: string } | null;
   suggestedWebhookUrl?: string;
   message?: string;
+}
+
+interface ChannelStatsResponse {
+  totalUsers: number;
+  verifiedSubscribers: number;
+  unverifiedUsers: number;
+  premiumUsers?: number;
+  enabledChannelsCount: number;
+}
+
+interface ChannelDiagnostic {
+  ok: boolean;
+  status?: string;
+  isAdmin?: boolean;
+  canInviteUsers?: boolean;
+  chatTitle?: string;
+  chatType?: string;
+  chatUsername?: string;
+  memberCount?: number | null;
+  checkedAt?: string;
+  error?: string;
+}
+
+interface TelegramBotUserRow {
+  telegramUserId: number;
+  firstName: string;
+  lastName?: string;
+  username?: string;
+  language: AppLanguage;
+  subscriptionVerified: boolean;
+  isPremium?: boolean;
+  premiumUntil?: string;
+  lastSeenAt?: string;
 }
 
 function makeId(prefix: string): string {
@@ -179,12 +216,19 @@ export function AdminDashboard({
   const [catNameRu, setCatNameRu] = useState('');
   const [catPremium, setCatPremium] = useState(false);
 
+  const [botUsers, setBotUsers] = useState<TelegramBotUserRow[]>([]);
+  const [channelStats, setChannelStats] = useState<ChannelStatsResponse | null>(null);
+  const [updatingBotUserId, setUpdatingBotUserId] = useState<number | null>(null);
+
   // Channel form state
+  const [editingChId, setEditingChId] = useState<string | null>(null);
   const [chTitle, setChTitle] = useState('');
   const [chId, setChId] = useState('');
   const [chUsername, setChUsername] = useState('');
   const [chInviteUrl, setChInviteUrl] = useState('');
+  const [chSortOrder, setChSortOrder] = useState('1');
   const [checkingChId, setCheckingChId] = useState<string | null>(null);
+  const [chDiagnostics, setChDiagnostics] = useState<Record<string, ChannelDiagnostic>>({});
 
   // Plan form state
   const [planNameUz, setPlanNameUz] = useState('');
@@ -241,11 +285,23 @@ export function AdminDashboard({
       }
       try {
         const headers = await authHeaders();
-        const resp = await fetch('/api/telegram/status', { headers });
-        if (resp.ok && active) {
-          const data = (await resp.json()) as BotStatusResponse;
+        const [statusResp, statsResp, usersResp] = await Promise.all([
+          fetch('/api/telegram/status', { headers }),
+          fetch('/api/telegram/channel-stats', { headers }),
+          fetch('/api/telegram/users', { headers }),
+        ]);
+        if (statusResp.ok && active) {
+          const data = (await statusResp.json()) as BotStatusResponse;
           setBotStatus(data);
           if (data.suggestedWebhookUrl) setWebhookInput(data.suggestedWebhookUrl);
+        }
+        if (statsResp.ok && active) {
+          const data = (await statsResp.json()) as ChannelStatsResponse;
+          setChannelStats(data);
+        }
+        if (usersResp.ok && active) {
+          const data = (await usersResp.json()) as { users?: TelegramBotUserRow[] };
+          if (Array.isArray(data.users)) setBotUsers(data.users);
         }
       } catch {
         // ignore network status probe error
@@ -453,6 +509,24 @@ export function AdminDashboard({
     }
   };
 
+  const resetChannelForm = () => {
+    setEditingChId(null);
+    setChTitle('');
+    setChId('');
+    setChUsername('');
+    setChInviteUrl('');
+    setChSortOrder(String(channels.length + 1));
+  };
+
+  const handleEditChannel = (ch: MandatoryChannel) => {
+    setEditingChId(ch.id);
+    setChTitle(ch.title);
+    setChId(ch.channelId);
+    setChUsername(ch.username || '');
+    setChInviteUrl(ch.inviteUrl);
+    setChSortOrder(String(ch.sortOrder ?? 1));
+  };
+
   const handleAddChannel = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isValidTelegramChannelInvite(chInviteUrl)) {
@@ -465,24 +539,37 @@ export function AdminDashboard({
       return;
     }
     const ts = new Date().toISOString();
+    const existing = editingChId ? channels.find((c) => c.id === editingChId) : undefined;
     try {
       await saveMandatoryChannel({
-        id: makeId('ch'),
+        id: existing ? existing.id : makeId('ch'),
         title: chTitle.trim(),
         channelId: chId.trim(),
-        username: chUsername.trim(),
+        username: chUsername.trim().replace(/^@/, ''),
         inviteUrl: chInviteUrl.trim(),
-        isEnabled: true,
-        sortOrder: channels.length + 1,
-        createdAt: ts,
+        isEnabled: existing ? existing.isEnabled : true,
+        sortOrder: Math.max(1, Number(chSortOrder) || channels.length + 1),
+        createdAt: existing ? existing.createdAt : ts,
         updatedAt: ts,
       });
-      setChTitle('');
-      setChId('');
-      setChUsername('');
-      setChInviteUrl('');
+      resetChannelForm();
       await onRefreshAll();
-      onNotify(lang === 'uz' ? 'Kanal qoʻshildi.' : 'Канал добавлен.');
+      try {
+        const headers = await authHeaders();
+        const statsResp = await fetch('/api/telegram/channel-stats', { headers });
+        if (statsResp.ok) setChannelStats((await statsResp.json()) as ChannelStatsResponse);
+      } catch {
+        // non-fatal stats refresh
+      }
+      onNotify(
+        existing
+          ? lang === 'uz'
+            ? 'Kanal yangilandi.'
+            : 'Канал обновлён.'
+          : lang === 'uz'
+          ? 'Kanal qoʻshildi.'
+          : 'Канал добавлен.'
+      );
     } catch (err) {
       onNotify((err as Error).message, true);
     }
@@ -497,7 +584,15 @@ export function AdminDashboard({
         headers,
         body: JSON.stringify({ channelId: channel.channelId }),
       });
-      const data = (await resp.json()) as { ok?: boolean; isAdmin?: boolean; status?: string; error?: string };
+      const data = (await resp.json()) as ChannelDiagnostic;
+      setChDiagnostics((prev) => ({
+        ...prev,
+        [channel.id]: {
+          ...data,
+          ok: Boolean(resp.ok && data.ok),
+          checkedAt: data.checkedAt || new Date().toISOString(),
+        },
+      }));
       if (!resp.ok || !data.ok) {
         onNotify(data.error || t.common.error, true);
         return;
@@ -516,6 +611,45 @@ export function AdminDashboard({
       onNotify((err as Error).message, true);
     } finally {
       setCheckingChId(null);
+    }
+  };
+
+  const handleSetBotUserPremium = async (
+    telegramUserId: number,
+    isPremium: boolean,
+    durationDays = 30
+  ) => {
+    setUpdatingBotUserId(telegramUserId);
+    try {
+      const headers = await authHeaders();
+      const resp = await fetch('/api/telegram/users/premium', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ telegramUserId, isPremium, durationDays }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; user?: TelegramBotUserRow; error?: string };
+      if (!resp.ok || !data.ok) {
+        onNotify(data.error || t.common.error, true);
+        return;
+      }
+      if (data.user) {
+        setBotUsers((prev) =>
+          prev.map((u) => (u.telegramUserId === telegramUserId ? { ...u, ...data.user } : u))
+        );
+      }
+      onNotify(
+        isPremium
+          ? lang === 'uz'
+            ? `Premium ${durationDays} kunga yoqildi.`
+            : `Premium активирован на ${durationDays} дн.`
+          : lang === 'uz'
+          ? 'Premium bekor qilindi.'
+          : 'Premium отменён.'
+      );
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setUpdatingBotUserId(null);
     }
   };
 
@@ -782,9 +916,9 @@ export function AdminDashboard({
                 ))}
               </div>
 
-              <div className="rounded-xl bg-[#111115] border border-[#26262F] p-6">
-                <h2 className="font-display text-xl font-semibold text-[#F5F5F7] mb-1">
-                  Telegram Bot
+              <div className="rounded-xl bg-[#111115] border border-[#26262F] p-6 space-y-2">
+                <h2 className="font-display text-xl font-semibold text-[#F5F5F7]">
+                  Telegram Bot & Mini App
                 </h2>
                 <p className="text-sm text-[#9A9AA6]">
                   {botStatus?.configured
@@ -795,9 +929,34 @@ export function AdminDashboard({
                     ? 'TELEGRAM_BOT_TOKEN server muhitida hali kiritilmagan.'
                     : 'TELEGRAM_BOT_TOKEN ещё не добавлен на сервере.'}
                 </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#9A9AA6] font-mono">
+                  {botStatus?.mode ? <span>Mode: {botStatus.mode}</span> : null}
+                  {botStatus?.storageMode ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>Storage: {botStatus.storageMode}</span>
+                    </>
+                  ) : null}
+                  {typeof botStatus?.registeredBotUsers === 'number' ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {lang === 'uz' ? 'Bot foydalanuvchilari' : 'Пользователей бота'}:{' '}
+                        {botStatus.registeredBotUsers}
+                      </span>
+                    </>
+                  ) : null}
+                </div>
                 {botStatus?.webhook?.url ? (
-                  <p className="mt-2 font-mono text-xs text-[#D4A84F]">
+                  <p className="font-mono text-xs text-[#D4A84F] break-all">
                     Webhook: {botStatus.webhook.url}
+                  </p>
+                ) : null}
+                {botStatus?.webhookSecretNormalized ? (
+                  <p className="text-xs text-[#D4A84F]">
+                    {lang === 'uz'
+                      ? 'TELEGRAM_WEBHOOK_SECRET Telegram talablariga avtomatik moslashtirilgan.'
+                      : 'TELEGRAM_WEBHOOK_SECRET автоматически нормализован под формат Telegram.'}
                   </p>
                 ) : null}
               </div>
@@ -1219,9 +1378,50 @@ export function AdminDashboard({
 
           {tab === 'channels' ? (
             <div className="space-y-6">
-              <h2 className="font-display text-2xl font-bold text-[#F5F5F7]">
-                {t.admin.tabs.channels}
-              </h2>
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <h2 className="font-display text-2xl font-bold text-[#F5F5F7]">
+                  {t.admin.tabs.channels}
+                </h2>
+                <p className="text-xs text-[#9A9AA6]">
+                  {lang === 'uz'
+                    ? 'Mini App ochilishi uchun bot barcha faol kanallarda administrator boʻlishi kerak.'
+                    : 'Для работы проверки бот должен быть администратором во всех активных каналах.'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {[
+                  {
+                    label: lang === 'uz' ? 'Jami Telegram foydalanuvchilar' : 'Всего в Telegram',
+                    val: channelStats?.totalUsers ?? botUsers.length,
+                  },
+                  {
+                    label: lang === 'uz' ? 'Tasdiqlangan obunachilar' : 'Подписка подтверждена',
+                    val: channelStats?.verifiedSubscribers ?? 0,
+                  },
+                  {
+                    label: lang === 'uz' ? 'Obunasi kutilmoqda' : 'Не подтвердили',
+                    val: channelStats?.unverifiedUsers ?? 0,
+                  },
+                  {
+                    label: lang === 'uz' ? 'Faol kanallar' : 'Активных каналов',
+                    val:
+                      channelStats?.enabledChannelsCount ??
+                      channels.filter((c) => c.isEnabled).length,
+                  },
+                ].map((kpi) => (
+                  <div
+                    key={kpi.label}
+                    className="rounded-xl bg-[#111115] border border-[#26262F] p-4"
+                  >
+                    <div className="text-xs text-[#9A9AA6]">{kpi.label}</div>
+                    <div className="mt-1.5 font-mono text-2xl font-semibold text-[#F5F5F7] tabular-nums">
+                      {kpi.val}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
               <form onSubmit={(e) => void handleAddChannel(e)} className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-[#111115] border border-[#26262F] p-5 rounded-xl">
                 <input
                   type="text"
@@ -1246,21 +1446,42 @@ export function AdminDashboard({
                   placeholder="username (optional)"
                   className="px-3.5 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm text-[#F5F5F7]"
                 />
-                <input
-                  type="url"
-                  required
-                  value={chInviteUrl}
-                  onChange={(e) => setChInviteUrl(e.target.value)}
-                  placeholder="https://t.me/your_channel"
-                  className="px-3.5 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7]"
-                />
-                <div className="md:col-span-2">
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    required
+                    value={chInviteUrl}
+                    onChange={(e) => setChInviteUrl(e.target.value)}
+                    placeholder="https://t.me/your_channel"
+                    className="flex-1 min-w-0 px-3.5 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7]"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={999}
+                    value={chSortOrder}
+                    onChange={(e) => setChSortOrder(e.target.value)}
+                    aria-label={lang === 'uz' ? 'Tartib raqami' : 'Порядок'}
+                    title={lang === 'uz' ? 'Tartib raqami' : 'Порядок'}
+                    className="w-20 px-3 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7] tabular-nums"
+                  />
+                </div>
+                <div className="md:col-span-2 flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
                     className="px-5 py-2.5 bg-[#C81E2B] hover:bg-[#A81622] text-white text-sm font-semibold rounded-lg cursor-pointer"
                   >
-                    {t.common.create}
+                    {editingChId ? t.common.save : t.common.create}
                   </button>
+                  {editingChId ? (
+                    <button
+                      type="button"
+                      onClick={resetChannelForm}
+                      className="px-4 py-2.5 border border-[#26262F] text-[#9A9AA6] hover:text-[#F5F5F7] text-sm font-medium rounded-lg cursor-pointer"
+                    >
+                      {t.common.cancel}
+                    </button>
+                  ) : null}
                 </div>
               </form>
 
@@ -1270,110 +1491,322 @@ export function AdminDashboard({
                     {lang === 'uz' ? 'Majburiy kanallar hali qoʻshilmagan.' : 'Обязательные каналы пока не добавлены.'}
                   </p>
                 ) : (
-                  channels.map((ch) => (
-                    <div key={ch.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="text-sm font-semibold text-[#F5F5F7]">{ch.title}</div>
-                        <div className="text-xs font-mono text-[#9A9AA6] mt-0.5">
-                          {ch.channelId} · {ch.inviteUrl}
+                  channels.map((ch) => {
+                    const diag = chDiagnostics[ch.id];
+                    return (
+                      <div key={ch.id} className="p-4 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[#F5F5F7]">
+                              <span>{ch.title}</span>
+                              <span className="text-xs font-mono font-normal text-[#9A9AA6]">
+                                #{ch.sortOrder ?? 1}
+                              </span>
+                              <span
+                                className={`text-xs font-normal ${
+                                  ch.isEnabled ? 'text-[#2DD4BF]' : 'text-[#9A9AA6]'
+                                }`}
+                              >
+                                · {ch.isEnabled ? t.common.enabled : t.common.disabled}
+                              </span>
+                            </div>
+                            <div className="text-xs font-mono text-[#9A9AA6] mt-0.5 break-all">
+                              {ch.channelId}
+                              {ch.username ? ` · @${ch.username.replace(/^@/, '')}` : ''} · {ch.inviteUrl}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 text-xs">
+                            <button
+                              type="button"
+                              disabled={checkingChId === ch.id}
+                              onClick={() => void handleVerifyBotInChannel(ch)}
+                              className="text-[#D4A84F] hover:underline cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {checkingChId === ch.id
+                                ? t.common.loading
+                                : lang === 'uz'
+                                ? 'Tekshirish'
+                                : 'Проверить'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleEditChannel(ch)}
+                              className="text-[#F5F5F7] hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              {t.common.edit}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await saveMandatoryChannel({
+                                  ...ch,
+                                  isEnabled: !ch.isEnabled,
+                                  updatedAt: new Date().toISOString(),
+                                });
+                                await onRefreshAll();
+                                try {
+                                  const headers = await authHeaders();
+                                  const statsResp = await fetch('/api/telegram/channel-stats', { headers });
+                                  if (statsResp.ok) setChannelStats((await statsResp.json()) as ChannelStatsResponse);
+                                } catch {
+                                  // ignore stats refresh error
+                                }
+                              }}
+                              className="text-[#9A9AA6] hover:text-[#F5F5F7] hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              {ch.isEnabled
+                                ? lang === 'uz'
+                                  ? 'Oʻchirish'
+                                  : 'Выключить'
+                                : lang === 'uz'
+                                ? 'Yoqish'
+                                : 'Включить'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await deleteMandatoryChannel(ch.id);
+                                if (editingChId === ch.id) resetChannelForm();
+                                await onRefreshAll();
+                              }}
+                              className="text-[#C81E2B] hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              {t.common.delete}
+                            </button>
+                          </div>
                         </div>
+
+                        {diag ? (
+                          <div
+                            className={`rounded-lg border px-3 py-2 text-xs font-mono flex flex-wrap items-center gap-x-3 gap-y-1 ${
+                              diag.ok && diag.isAdmin
+                                ? 'bg-[#0C1D1A] border-[#2DD4BF]/40 text-[#99F6E4]'
+                                : 'bg-[#211014] border-[#C81E2B]/50 text-[#FCA5A5]'
+                            }`}
+                          >
+                            {diag.ok ? (
+                              <>
+                                <span>
+                                  {diag.isAdmin
+                                    ? lang === 'uz'
+                                      ? 'Bot admin: HA'
+                                      : 'Бот админ: ДА'
+                                    : lang === 'uz'
+                                    ? 'Bot admin: YOʻQ'
+                                    : 'Бот админ: НЕТ'}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>Status: {diag.status}</span>
+                                {diag.chatTitle ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{diag.chatTitle}</span>
+                                  </>
+                                ) : null}
+                                {typeof diag.memberCount === 'number' ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>
+                                      {diag.memberCount}{' '}
+                                      {lang === 'uz' ? 'obunachi' : 'уч.'}
+                                    </span>
+                                  </>
+                                ) : null}
+                                {diag.checkedAt ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>
+                                      {new Date(diag.checkedAt).toLocaleTimeString()}
+                                    </span>
+                                  </>
+                                ) : null}
+                              </>
+                            ) : (
+                              <span>{diag.error || t.common.error}</span>
+                            )}
+                          </div>
+                        ) : null}
                       </div>
-                      <div className="flex items-center gap-3 text-xs">
-                        <button
-                          type="button"
-                          disabled={checkingChId === ch.id}
-                          onClick={() => void handleVerifyBotInChannel(ch)}
-                          className="text-[#D4A84F] hover:underline cursor-pointer disabled:opacity-50"
-                        >
-                          {lang === 'uz' ? 'Bot huquqini tekshirish' : 'Проверить права бота'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await saveMandatoryChannel({ ...ch, isEnabled: !ch.isEnabled });
-                            await onRefreshAll();
-                          }}
-                          className="text-[#F5F5F7] hover:underline cursor-pointer"
-                        >
-                          {ch.isEnabled ? t.common.enabled : t.common.disabled}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await deleteMandatoryChannel(ch.id);
-                            await onRefreshAll();
-                          }}
-                          className="text-[#C81E2B] hover:underline cursor-pointer"
-                        >
-                          {t.common.delete}
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
           ) : null}
 
           {tab === 'users' ? (
-            <div className="overflow-x-auto rounded-xl border border-[#26262F] bg-[#111115]">
-              <table className="w-full text-sm text-left">
-                <thead className="border-b border-[#26262F] text-xs text-[#9A9AA6]">
-                  <tr>
-                    <th className="py-3 px-4">User</th>
-                    <th className="py-3 px-4">Telegram ID</th>
-                    <th className="py-3 px-4">Lang</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Refs</th>
-                    <th className="py-3 px-4 text-right">{t.common.actions}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#26262F]">
-                  {profiles.map((p) => (
-                    <tr key={p.uid}>
-                      <td className="py-3 px-4">
-                        <div className="text-[#F5F5F7] font-medium">{p.displayName}</div>
-                        <div className="text-xs text-[#9A9AA6]">{p.email || p.username}</div>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs text-[#9A9AA6]">
-                        {p.telegramId || '—'}
-                      </td>
-                      <td className="py-3 px-4 uppercase text-xs text-[#9A9AA6]">{p.language}</td>
-                      <td className="py-3 px-4 text-xs text-[#D4A84F]">
-                        {p.isPremium ? 'Premium' : t.common.freeAccess}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#F5F5F7]">
-                        {p.referralCount}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        {p.isPremium ? (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await cancelUserPremium(p.uid);
-                              setProfiles(await fetchAllProfiles());
-                            }}
-                            className="text-xs text-[#C81E2B] hover:underline cursor-pointer"
-                          >
-                            {t.common.cancel} Premium
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await activateUserPremium(p.uid, 'manual', 30, user.uid);
-                              setProfiles(await fetchAllProfiles());
-                            }}
-                            className="text-xs text-[#D4A84F] hover:underline cursor-pointer"
-                          >
-                            +30d Premium
-                          </button>
-                        )}
-                      </td>
+            <div className="space-y-8">
+              <div className="overflow-x-auto rounded-xl border border-[#26262F] bg-[#111115]">
+                <div className="px-4 py-3 border-b border-[#26262F] text-sm font-semibold text-[#F5F5F7]">
+                  {lang === 'uz' ? 'Web foydalanuvchilar' : 'Веб-пользователи'} ({profiles.length})
+                </div>
+                <table className="w-full text-sm text-left">
+                  <thead className="border-b border-[#26262F] text-xs text-[#9A9AA6]">
+                    <tr>
+                      <th className="py-3 px-4">User</th>
+                      <th className="py-3 px-4">Telegram ID</th>
+                      <th className="py-3 px-4">Lang</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Refs</th>
+                      <th className="py-3 px-4 text-right">{t.common.actions}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#26262F]">
+                    {profiles.map((p) => (
+                      <tr key={p.uid}>
+                        <td className="py-3 px-4">
+                          <div className="text-[#F5F5F7] font-medium">{p.displayName}</div>
+                          <div className="text-xs text-[#9A9AA6]">{p.email || p.username}</div>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-[#9A9AA6]">
+                          {p.telegramId || '—'}
+                        </td>
+                        <td className="py-3 px-4 uppercase text-xs text-[#9A9AA6]">{p.language}</td>
+                        <td className="py-3 px-4 text-xs text-[#D4A84F]">
+                          {p.isPremium ? 'Premium' : t.common.freeAccess}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-[#F5F5F7]">
+                          {p.referralCount}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {p.isPremium ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await cancelUserPremium(p.uid);
+                                setProfiles(await fetchAllProfiles());
+                              }}
+                              className="text-xs text-[#C81E2B] hover:underline cursor-pointer"
+                            >
+                              {t.common.cancel} Premium
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await activateUserPremium(p.uid, 'manual', 30, user.uid);
+                                setProfiles(await fetchAllProfiles());
+                              }}
+                              className="text-xs text-[#D4A84F] hover:underline cursor-pointer"
+                            >
+                              +30d Premium
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-[#26262F] bg-[#111115]">
+                <div className="px-4 py-3 border-b border-[#26262F] text-sm font-semibold text-[#F5F5F7]">
+                  {lang === 'uz'
+                    ? 'Telegram Mini App / Bot foydalanuvchilari'
+                    : 'Пользователи Telegram Mini App / бота'}{' '}
+                  ({botUsers.length})
+                </div>
+                {botUsers.length === 0 ? (
+                  <p className="p-6 text-sm text-[#9A9AA6]">
+                    {lang === 'uz'
+                      ? 'Hozircha bot orqali roʻyxatdan oʻtgan foydalanuvchi yoʻq.'
+                      : 'Пока нет зарегистрированных пользователей бота.'}
+                  </p>
+                ) : (
+                  <table className="w-full text-sm text-left">
+                    <thead className="border-b border-[#26262F] text-xs text-[#9A9AA6]">
+                      <tr>
+                        <th className="py-3 px-4">User</th>
+                        <th className="py-3 px-4">Telegram ID</th>
+                        <th className="py-3 px-4">Lang</th>
+                        <th className="py-3 px-4">
+                          {lang === 'uz' ? 'Obuna' : 'Подписка'}
+                        </th>
+                        <th className="py-3 px-4">Premium</th>
+                        <th className="py-3 px-4 text-right">{t.common.actions}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#26262F]">
+                      {botUsers.map((bu) => {
+                        const premiumActive = Boolean(
+                          bu.isPremium &&
+                            (!bu.premiumUntil || new Date(bu.premiumUntil).getTime() > Date.now())
+                        );
+                        return (
+                          <tr key={bu.telegramUserId}>
+                            <td className="py-3 px-4">
+                              <div className="text-[#F5F5F7] font-medium">
+                                {[bu.firstName, bu.lastName].filter(Boolean).join(' ') || 'User'}
+                              </div>
+                              <div className="text-xs text-[#9A9AA6]">
+                                {bu.username ? `@${bu.username}` : '—'}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs text-[#9A9AA6]">
+                              {bu.telegramUserId}
+                            </td>
+                            <td className="py-3 px-4 uppercase text-xs text-[#9A9AA6]">
+                              {bu.language}
+                            </td>
+                            <td className="py-3 px-4 text-xs">
+                              <span
+                                className={
+                                  bu.subscriptionVerified ? 'text-[#2DD4BF]' : 'text-[#9A9AA6]'
+                                }
+                              >
+                                {bu.subscriptionVerified
+                                  ? lang === 'uz'
+                                    ? 'Tasdiqlangan'
+                                    : 'Подтверждена'
+                                  : lang === 'uz'
+                                  ? 'Kutilmoqda'
+                                  : 'Не подтверждена'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-[#D4A84F]">
+                              {premiumActive ? (
+                                <span>
+                                  Premium
+                                  {bu.premiumUntil
+                                    ? ` · ${new Date(bu.premiumUntil).toLocaleDateString()}`
+                                    : ''}
+                                </span>
+                              ) : (
+                                <span className="text-[#9A9AA6]">{t.common.freeAccess}</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {premiumActive ? (
+                                <button
+                                  type="button"
+                                  disabled={updatingBotUserId === bu.telegramUserId}
+                                  onClick={() =>
+                                    void handleSetBotUserPremium(bu.telegramUserId, false)
+                                  }
+                                  className="text-xs text-[#C81E2B] hover:underline cursor-pointer disabled:opacity-50"
+                                >
+                                  {t.common.cancel} Premium
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={updatingBotUserId === bu.telegramUserId}
+                                  onClick={() =>
+                                    void handleSetBotUserPremium(bu.telegramUserId, true, 30)
+                                  }
+                                  className="text-xs text-[#D4A84F] hover:underline cursor-pointer disabled:opacity-50"
+                                >
+                                  +30d Premium
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
           ) : null}
 

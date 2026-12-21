@@ -4,6 +4,17 @@ import type { Firestore } from 'firebase-admin/firestore';
 
 export type BotLang = 'uz' | 'ru';
 
+export interface BotUserRatingEntry {
+  stars: number;
+  updatedAt: string;
+}
+
+export interface BotSearchHistoryItem {
+  query: string;
+  searchType: 'title' | 'code';
+  createdAt: string;
+}
+
 export interface BotUserRecord {
   telegramId: string;
   chatId: number;
@@ -17,6 +28,11 @@ export interface BotUserRecord {
   referralCount: number;
   isVerifiedMember: boolean;
   lastSubscribedOkAt: string;
+  lastSubscriptionCheckAt?: string;
+  isPremium?: boolean;
+  premiumUntil?: string;
+  ratings?: Record<string, BotUserRatingEntry>;
+  searchHistory?: BotSearchHistoryItem[];
   startCount: number;
   searchCount: number;
   joinedAt: string;
@@ -230,6 +246,65 @@ export class BotStore {
       ...existing,
       isVerifiedMember: isVerified,
       lastSubscribedOkAt: isVerified ? now : existing.lastSubscribedOkAt,
+      lastSubscriptionCheckAt: now,
+      lastSeenAt: now,
+      updatedAt: now,
+    });
+  }
+
+  public async setUserRating(
+    telegramUserId: number,
+    movieId: string,
+    stars: number
+  ): Promise<BotUserRecord | null> {
+    const existing = await this.getUser(telegramUserId);
+    if (!existing) return null;
+    const clamped = Math.max(1, Math.min(5, Math.round(stars)));
+    const now = new Date().toISOString();
+    const nextRatings = {
+      ...(existing.ratings || {}),
+      [movieId]: { stars: clamped, updatedAt: now },
+    };
+    return this.saveUser({
+      ...existing,
+      ratings: nextRatings,
+      lastSeenAt: now,
+      updatedAt: now,
+    });
+  }
+
+  public async setPremiumStatus(
+    telegramUserId: number,
+    isPremium: boolean,
+    premiumUntil?: string
+  ): Promise<BotUserRecord | null> {
+    const existing = await this.getUser(telegramUserId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    return this.saveUser({
+      ...existing,
+      isPremium,
+      premiumUntil: isPremium ? premiumUntil || '' : '',
+      updatedAt: now,
+    });
+  }
+
+  public async addSearchHistory(
+    telegramUserId: number,
+    query: string,
+    searchType: 'title' | 'code'
+  ): Promise<void> {
+    const existing = await this.getUser(telegramUserId);
+    if (!existing) return;
+    const now = new Date().toISOString();
+    const next = [
+      { query: query.trim().slice(0, 120), searchType, createdAt: now },
+      ...(existing.searchHistory || []),
+    ].slice(0, 30);
+    await this.saveUser({
+      ...existing,
+      searchHistory: next,
+      searchCount: (existing.searchCount || 0) + 1,
       lastSeenAt: now,
       updatedAt: now,
     });
@@ -285,5 +360,43 @@ export class BotStore {
     return Object.values(this.state.users)
       .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
       .slice(0, limit);
+  }
+
+  public async getSubscriptionStats(): Promise<{
+    totalUsers: number;
+    verifiedSubscribers: number;
+    unverifiedUsers: number;
+    uzUsers: number;
+    ruUsers: number;
+    premiumUsers: number;
+    activeToday: number;
+  }> {
+    const users = await this.listUsers(2000);
+    const today = new Date().toISOString().slice(0, 10);
+    let verifiedSubscribers = 0;
+    let uzUsers = 0;
+    let ruUsers = 0;
+    let premiumUsers = 0;
+    let activeToday = 0;
+    for (const u of users) {
+      if (u.isVerifiedMember) verifiedSubscribers += 1;
+      if (u.language === 'ru') ruUsers += 1;
+      else uzUsers += 1;
+      if (u.isPremium && (!u.premiumUntil || new Date(u.premiumUntil).getTime() > Date.now())) {
+        premiumUsers += 1;
+      }
+      if (u.lastSeenAt && u.lastSeenAt.startsWith(today)) {
+        activeToday += 1;
+      }
+    }
+    return {
+      totalUsers: users.length,
+      verifiedSubscribers,
+      unverifiedUsers: Math.max(0, users.length - verifiedSubscribers),
+      uzUsers,
+      ruUsers,
+      premiumUsers,
+      activeToday,
+    };
   }
 }

@@ -6,6 +6,7 @@ import {
   Heart,
   History,
   Lock,
+  Star,
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
@@ -14,6 +15,7 @@ import type {
   Category,
   Movie,
   MovieStatisticEvent,
+  NavSection,
   PaymentRecord,
   PremiumPlan,
   SearchHistoryEntry,
@@ -21,6 +23,7 @@ import type {
   UserProfile,
 } from '../lib/types';
 import type { Translations } from '../lib/i18n';
+import type { MiniAppSessionUser } from '../lib/telegramWebApp';
 import { MovieCard } from './MovieCard';
 
 /* ===================== FAVORITES VIEW ===================== */
@@ -28,6 +31,7 @@ interface FavoritesViewProps {
   t: Translations;
   lang: AppLanguage;
   user: UserProfile | null;
+  miniAppUser?: MiniAppSessionUser | null;
   movies: Movie[];
   favoriteIds: Set<string>;
   categories: Category[];
@@ -40,6 +44,7 @@ export function FavoritesView({
   t,
   lang,
   user,
+  miniAppUser,
   movies,
   favoriteIds,
   categories,
@@ -52,6 +57,8 @@ export function FavoritesView({
     [movies, favoriteIds]
   );
 
+  const hasAccount = Boolean(user || miniAppUser);
+
   return (
     <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
       <div className="mb-8">
@@ -61,7 +68,7 @@ export function FavoritesView({
         <p className="mt-2 text-sm text-[#9A9AA6]">{t.favorites.subtitle}</p>
       </div>
 
-      {!user ? (
+      {!hasAccount ? (
         <div className="rounded-xl bg-[#111115] border border-[#26262F] p-10 text-center max-w-lg mx-auto">
           <Heart className="w-8 h-8 text-[#C81E2B] mx-auto mb-3" />
           <p className="text-sm text-[#9A9AA6] mb-5">{t.favorites.signInRequired}</p>
@@ -216,6 +223,113 @@ export function TopMoviesView({
               onToggleFavorite={onToggleFavorite}
               rank={idx + 1}
             />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ===================== RATINGS VIEW ===================== */
+interface RatingsViewProps {
+  t: Translations;
+  lang: AppLanguage;
+  movies: Movie[];
+  categories: Category[];
+  favoriteIds: Set<string>;
+  userStarsByMovie: Map<string, number>;
+  onOpenMovie: (m: Movie) => void;
+  onToggleFavorite: (m: Movie) => void;
+}
+
+export function RatingsView({
+  t,
+  lang,
+  movies,
+  categories,
+  favoriteIds,
+  userStarsByMovie,
+  onOpenMovie,
+  onToggleFavorite,
+}: RatingsViewProps) {
+  const [filter, setFilter] = useState<'all' | 'mine'>('all');
+
+  const ratedMovies = useMemo(() => {
+    if (filter === 'mine') {
+      return movies.filter((m) => userStarsByMovie.has(m.id));
+    }
+    return [...movies]
+      .sort((a, b) => b.averageRating - a.averageRating || b.ratingCount - a.ratingCount);
+  }, [filter, movies, userStarsByMovie]);
+
+  return (
+    <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-3xl sm:text-5xl font-bold text-[#F5F5F7]">
+            {t.nav.ratings}
+          </h1>
+          <p className="mt-2 text-sm text-[#9A9AA6]">
+            {lang === 'uz'
+              ? 'Eng yuqori baholangan filmlar va siz qoʻygan baholar.'
+              : 'Фильмы с самым высоким рейтингом и ваши личные оценки.'}
+          </p>
+        </div>
+        <div className="inline-flex items-center gap-1 p-1 bg-[#111115] border border-[#26262F] rounded-lg">
+          <button
+            type="button"
+            onClick={() => setFilter('all')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer ${
+              filter === 'all' ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6]'
+            }`}
+          >
+            {lang === 'uz' ? 'Barcha reytinglar' : 'Все рейтинги'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('mine')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer ${
+              filter === 'mine' ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6]'
+            }`}
+          >
+            {lang === 'uz' ? `Mening baholarim (${userStarsByMovie.size})` : `Мои оценки (${userStarsByMovie.size})`}
+          </button>
+        </div>
+      </div>
+
+      {ratedMovies.length === 0 ? (
+        <div className="rounded-xl bg-[#111115] border border-[#26262F] p-10 text-center max-w-lg mx-auto">
+          <Star className="w-8 h-8 text-[#D4A84F] mx-auto mb-3" />
+          <p className="text-sm text-[#9A9AA6]">
+            {filter === 'mine'
+              ? lang === 'uz'
+                ? 'Siz hali birorta filmga baho bermagansiz. Film sahifasini ochib yulduzcha tanlang.'
+                : 'Вы ещё не оценили ни одного фильма. Откройте карточку фильма и выберите звёзды.'
+              : t.top.noData}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+          {ratedMovies.map((m, idx) => (
+            <div key={m.id} className="space-y-1.5">
+              <MovieCard
+                movie={m}
+                lang={lang}
+                categories={categories}
+                isFavorite={favoriteIds.has(m.id)}
+                onOpen={onOpenMovie}
+                onToggleFavorite={onToggleFavorite}
+                rank={filter === 'all' ? idx + 1 : undefined}
+              />
+              {userStarsByMovie.has(m.id) ? (
+                <div className="flex items-center gap-1 text-xs font-mono text-[#D4A84F] tabular-nums px-1">
+                  <Star className="w-3.5 h-3.5" fill="#D4A84F" />
+                  <span>
+                    {t.movie.yourRating}: {userStarsByMovie.get(m.id)}/5
+                  </span>
+                </div>
+              ) : null}
+            </div>
           ))}
         </div>
       )}
@@ -459,9 +573,11 @@ interface ProfileViewProps {
   t: Translations;
   lang: AppLanguage;
   user: UserProfile | null;
+  miniAppUser?: MiniAppSessionUser | null;
   favoritesCount: number;
   searchHistory: SearchHistoryEntry[];
   settings: SystemSettings;
+  onNavigate?: (nav: NavSection) => void;
   onSignIn: () => void;
   onSignOut: () => void;
   onSaveProfile: (patch: Partial<Pick<UserProfile, 'displayName' | 'username' | 'telegramId' | 'language'>>) => Promise<void>;
@@ -474,9 +590,11 @@ export function ProfileView({
   t,
   lang,
   user,
+  miniAppUser,
   favoritesCount,
   searchHistory,
   settings,
+  onNavigate,
   onSignIn,
   onSignOut,
   onSaveProfile,
@@ -489,6 +607,141 @@ export function ProfileView({
   const [telegramId, setTelegramId] = useState(user?.telegramId || '');
   const [saving, setSaving] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
+
+  // Telegram Mini App profile view (when opened inside Telegram without Google sign-in)
+  if (!user && miniAppUser) {
+    const refUrl = settings.botUsername
+      ? `https://t.me/${settings.botUsername.replace(/^@/, '')}?start=ref_${miniAppUser.telegramId}`
+      : `${window.location.origin}/?ref=${miniAppUser.telegramId}`;
+    return (
+      <section className="max-w-3xl mx-auto px-4 sm:px-6 py-10 space-y-6">
+        <div className="rounded-2xl bg-[#111115] border border-[#26262F] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h1 className="font-display text-3xl font-bold text-[#F5F5F7]">
+                {miniAppUser.firstName} {miniAppUser.lastName}
+              </h1>
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#9A9AA6] font-mono tabular-nums">
+                <span>ID: {miniAppUser.telegramId}</span>
+                {miniAppUser.username ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>@{miniAppUser.username}</span>
+                  </>
+                ) : null}
+                <span aria-hidden="true">·</span>
+                <span className="text-[#D4A84F] font-sans font-semibold">
+                  {miniAppUser.isPremium ? t.auth.premiumBadge : t.common.freeAccess}
+                </span>
+              </div>
+              {miniAppUser.isPremium && miniAppUser.premiumUntil ? (
+                <p className="mt-2 text-xs text-[#D4A84F]">
+                  {t.premium.activeUntil}: {new Date(miniAppUser.premiumUntil).toLocaleDateString()}
+                </p>
+              ) : null}
+            </div>
+            <div className="inline-flex gap-1 p-1 bg-[#08080A] border border-[#26262F] rounded-lg">
+              <button
+                type="button"
+                onClick={() => onChangeLang('uz')}
+                className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer ${
+                  lang === 'uz' ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6]'
+                }`}
+              >
+                Oʻzbekcha
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLang('ru')}
+                className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer ${
+                  lang === 'ru' ? 'bg-[#C81E2B] text-white' : 'text-[#9A9AA6]'
+                }`}
+              >
+                Русский
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-6 grid grid-cols-3 gap-4 pt-5 border-t border-[#26262F]">
+            <div>
+              <div className="text-xs text-[#9A9AA6]">{t.profile.favoritesCount}</div>
+              <div className="mt-1 font-mono text-2xl text-[#F5F5F7] tabular-nums">
+                {miniAppUser.favoriteMovieIds.length}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-[#9A9AA6]">{t.nav.ratings}</div>
+              <div className="mt-1 font-mono text-2xl text-[#F5F5F7] tabular-nums">
+                {Object.keys(miniAppUser.ratings || {}).length}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-[#9A9AA6]">{t.profile.invitedCount}</div>
+              <div className="mt-1 font-mono text-2xl text-[#F5F5F7] tabular-nums">
+                {miniAppUser.referralCount}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {onNavigate ? (
+          <div className="grid grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('top')}
+              className="min-h-[52px] rounded-xl bg-[#111115] border border-[#26262F] hover:border-[#D4A84F]/60 text-xs font-semibold text-[#F5F5F7] cursor-pointer"
+            >
+              {t.nav.top}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('ratings')}
+              className="min-h-[52px] rounded-xl bg-[#111115] border border-[#26262F] hover:border-[#D4A84F]/60 text-xs font-semibold text-[#F5F5F7] cursor-pointer"
+            >
+              {t.nav.ratings}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('premium')}
+              className="min-h-[52px] rounded-xl bg-[#111115] border border-[#D4A84F]/40 text-xs font-semibold text-[#D4A84F] cursor-pointer"
+            >
+              {t.nav.premium}
+            </button>
+          </div>
+        ) : null}
+
+        <div className="rounded-xl bg-[#111115] border border-[#26262F] p-5">
+          <h2 className="font-display text-xl font-semibold text-[#F5F5F7]">
+            {t.profile.referralTitle}
+          </h2>
+          <p className="mt-1 text-xs text-[#9A9AA6]">{t.profile.referralSubtitle}</p>
+          <div className="mt-3 flex items-center gap-2">
+            <input
+              type="text"
+              readOnly
+              value={refUrl}
+              className="flex-1 px-3 py-2 bg-[#08080A] border border-[#26262F] rounded-lg text-xs font-mono text-[#F5F5F7]"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(refUrl);
+                  setCopiedRef(true);
+                  setTimeout(() => setCopiedRef(false), 1800);
+                } catch {
+                  // ignore
+                }
+              }}
+              className="px-3.5 py-2 bg-[#D4A84F] text-[#08080A] text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap"
+            >
+              {copiedRef ? 'OK' : t.profile.copyLink}
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   if (!user) {
     return (
