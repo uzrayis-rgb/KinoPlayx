@@ -149,8 +149,8 @@ export function SubscriptionGate({
                   ? 'Tekshirilmoqda...'
                   : 'Проверка...'
                 : isUz
-                ? 'OBUNANI TEKSHIRISH'
-                : 'ПРОВЕРИТЬ ПОДПИСКУ'}
+                ? 'Obunani tekshirish'
+                : 'Проверить подписку'}
             </span>
           </button>
         </div>

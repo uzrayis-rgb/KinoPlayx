@@ -112,7 +112,52 @@ function safeCompareSecret(expected: string, provided: string): boolean {
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '3mb' }));
+
+const POSTERS_DIR = path.resolve(process.env.BOT_DATA_DIR || './data', 'posters');
+try {
+  fs.mkdirSync(POSTERS_DIR, { recursive: true });
+} catch {
+  // ignore mkdir errors at startup; handled on upload
+}
+
+function parseTelegramPostUrlStrict(rawUrl: string): { normalizedUrl: string; channelId: string; messageId: number } | null {
+  const trimmed = (rawUrl || '').trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || (parsed.hostname !== 't.me' && parsed.hostname !== 'telegram.me')) {
+    return null;
+  }
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 3 && segments[0] === 'c') {
+    const numericChannel = segments[1];
+    const messageId = Number(segments[2]);
+    if (/^\d{5,20}$/.test(numericChannel) && Number.isInteger(messageId) && messageId > 0) {
+      return {
+        channelId: `-100${numericChannel}`,
+        messageId,
+        normalizedUrl: `https://t.me/c/${numericChannel}/${messageId}`,
+      };
+    }
+    return null;
+  }
+  if (segments.length === 2) {
+    const username = segments[0];
+    const messageId = Number(segments[1]);
+    if (/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(username) && Number.isInteger(messageId) && messageId > 0) {
+      return {
+        channelId: `@${username}`,
+        messageId,
+        normalizedUrl: `https://t.me/${username}/${messageId}`,
+      };
+    }
+  }
+  return null;
+}
 
 // Simple in-memory sliding window rate limiter
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -186,18 +231,24 @@ async function verifyAdminRequest(req: AuthedRequest, res: Response, next: NextF
 // Secret-safe Telegram Bot API client with timeout & logging
 async function telegramCall<T = unknown>(
   method: string,
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  timeoutMs?: number
 ): Promise<TelegramCallResult<T>> {
   if (!TELEGRAM_BOT_TOKEN) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN is not configured on the server.' };
   }
+  const pollSeconds =
+    method === 'getUpdates' && typeof body?.timeout === 'number' && body.timeout > 0
+      ? body.timeout
+      : 0;
+  const effectiveTimeoutMs = timeoutMs ?? (pollSeconds > 0 ? (pollSeconds + 15) * 1000 : 15_000);
   const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`;
   try {
     const resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     });
     const data = (await resp.json()) as TelegramCallResult<T>;
     if (!data.ok) {
@@ -319,6 +370,44 @@ async function loadPublicMovies(): Promise<PublicCatalogMovie[]> {
     .filter((m) => m.id && isSafeTelegramUrl(m.telegramPostUrl));
 }
 
+async function loadMiniAppMovies() {
+  const docs = await fetchPublicCollection('movies', 300);
+  return docs
+    .map(({ id: docId, fields: f }) => {
+      const titleUz = readRestString(f, 'titleUz');
+      const titleRu = readRestString(f, 'titleRu');
+      return {
+        id: readRestString(f, 'id') || docId,
+        code: readRestString(f, 'code'),
+        titleUz,
+        titleRu,
+        titleLowerUz: readRestString(f, 'titleLowerUz') || titleUz.toLowerCase(),
+        titleLowerRu: readRestString(f, 'titleLowerRu') || titleRu.toLowerCase(),
+        descriptionUz: readRestString(f, 'descriptionUz'),
+        descriptionRu: readRestString(f, 'descriptionRu'),
+        releaseYear: readRestNumber(f, 'releaseYear'),
+        categoryIds: readRestStringArray(f, 'categoryIds'),
+        durationMinutes: readRestNumber(f, 'durationMinutes'),
+        language: readRestString(f, 'language'),
+        posterUrl: readRestString(f, 'posterUrl'),
+        telegramChannelId: readRestString(f, 'telegramChannelId'),
+        telegramMessageId: readRestNumber(f, 'telegramMessageId'),
+        telegramPostUrl: readRestString(f, 'telegramPostUrl'),
+        isFeatured: readRestBool(f, 'isFeatured'),
+        isPremiumOnly: readRestBool(f, 'isPremiumOnly'),
+        viewsCount: readRestNumber(f, 'viewsCount'),
+        telegramOpensCount: readRestNumber(f, 'telegramOpensCount'),
+        searchHitsCount: readRestNumber(f, 'searchHitsCount'),
+        ratingSum: readRestNumber(f, 'ratingSum'),
+        ratingCount: readRestNumber(f, 'ratingCount'),
+        averageRating: readRestNumber(f, 'averageRating'),
+        createdAt: readRestString(f, 'createdAt'),
+        updatedAt: readRestString(f, 'updatedAt'),
+      };
+    })
+    .filter((m) => m.id && (m.titleUz || m.titleRu));
+}
+
 async function loadPublicCategories(): Promise<PublicCategory[]> {
   const docs = await fetchPublicCollection('categories', 100);
   return docs
@@ -327,7 +416,10 @@ async function loadPublicCategories(): Promise<PublicCategory[]> {
       slug: readRestString(f, 'slug') || docId,
       nameUz: readRestString(f, 'nameUz'),
       nameRu: readRestString(f, 'nameRu'),
+      isPremiumOnly: readRestBool(f, 'isPremiumOnly'),
       sortOrder: readRestNumber(f, 'sortOrder'),
+      createdAt: readRestString(f, 'createdAt'),
+      updatedAt: readRestString(f, 'updatedAt'),
     }))
     .filter((c) => c.id && (c.nameUz || c.nameRu))
     .sort((a, b) => a.sortOrder - b.sortOrder);
@@ -367,14 +459,7 @@ const botDeps: BotDependencies = {
 async function configureBotCommands(): Promise<void> {
   await telegramCall('setMyCommands', {
     commands: [
-      { command: 'start', description: 'Botni boshlash / Запустить бота' },
-      { command: 'search', description: 'Kino qidirish / Поиск фильмов' },
-      { command: 'categories', description: 'Kategoriyalar / Категории' },
-      { command: 'top', description: 'Top filmlar / Топ фильмов' },
-      { command: 'favorites', description: 'Saralanganlar / Избранное' },
-      { command: 'premium', description: 'Premium obuna / Подписка Premium' },
-      { command: 'profile', description: 'Profil / Профиль' },
-      { command: 'lang', description: 'Til / Язык' },
+      { command: 'start', description: 'PLAYX KINO’ni ochish / Открыть PLAYX KINO' },
     ],
   });
 
@@ -493,14 +578,78 @@ async function initTelegramBotOnStartup(): Promise<void> {
   }
 }
 
-// Safe health endpoint for Render health checks
+// Safe health endpoint for Render health checks & public bot launch link
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     botConfigured: Boolean(TELEGRAM_BOT_TOKEN),
     botMode: activeMode,
+    botUsername: activeBotUsername || '',
     storageMode: botStore.getStorageMode(),
   });
+});
+
+// Serve uploaded movie posters safely (no path traversal, strict extension whitelist)
+app.get('/api/posters/:filename', (req: Request, res: Response) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-zA-Z0-9_-]{4,80}\.(jpg|png|webp)$/.test(filename)) {
+    res.status(400).end();
+    return;
+  }
+  const fullPath = path.resolve(POSTERS_DIR, filename);
+  if (!fullPath.startsWith(POSTERS_DIR + path.sep) || !fs.existsSync(fullPath)) {
+    res.status(404).end();
+    return;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(fullPath);
+});
+
+// Admin: upload a movie poster image (validates MIME + magic bytes + 1.5MB max size)
+const uploadPosterSchema = z.object({
+  dataUrl: z.string().min(32).max(2_200_000),
+});
+
+app.post('/api/admin/upload-poster', rateLimit(30), verifyAdminRequest, (req: AuthedRequest, res: Response) => {
+  const parsed = uploadPosterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid image payload.' });
+    return;
+  }
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(parsed.data.dataUrl.trim());
+  if (!match) {
+    res.status(400).json({ ok: false, error: 'Only JPEG, PNG, or WebP images are supported.' });
+    return;
+  }
+  const mime = match[1];
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.length < 16 || buf.length > 1_500_000) {
+    res.status(400).json({ ok: false, error: 'Image size must be under 1.5 MB.' });
+    return;
+  }
+  // Verify file magic bytes match declared image MIME type
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isWebp = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  if ((mime === 'image/jpeg' && !isJpeg) || (mime === 'image/png' && !isPng) || (mime === 'image/webp' && !isWebp)) {
+    res.status(400).json({ ok: false, error: 'Uploaded file content does not match image type.' });
+    return;
+  }
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  const filename = `poster_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+  try {
+    fs.mkdirSync(POSTERS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(POSTERS_DIR, filename), buf);
+    const relativeUrl = `/api/posters/${filename}`;
+    res.json({ ok: true, url: relativeUrl, filename });
+  } catch (err) {
+    logBot('error', 'poster_upload_failed', { error: (err as Error).message });
+    res.status(500).json({ ok: false, error: 'Could not save poster image on server.' });
+  }
 });
 
 // Admin: inspect live Telegram bot connection & webhook state
@@ -909,6 +1058,103 @@ app.post('/api/miniapp/search-history', rateLimit(60), async (req: Request, res:
   }
   await botStore.addSearchHistory(verified.user.id, parsed.data.query, parsed.data.searchType);
   res.json({ ok: true });
+});
+
+// 7. Protected Mini App catalog loader (verifies initData + live mandatory channel subscription)
+app.post('/api/miniapp/movies', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppInitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Missing Telegram initData.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  try {
+    const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+    if (!sub.subscribedAll) {
+      res.status(403).json({
+        ok: false,
+        error: 'Mandatory channel subscription required.',
+        missing: sub.missing.map((ch) => ({
+          id: ch.id,
+          title: ch.title,
+          channelId: ch.channelId,
+          inviteUrl: ch.inviteUrl,
+        })),
+        hasConfigErrors: sub.configErrors.length > 0,
+      });
+      return;
+    }
+    const [movies, categories] = await Promise.all([loadMiniAppMovies(), loadPublicCategories()]);
+    res.json({ ok: true, movies, categories });
+  } catch (err) {
+    logBot('error', 'miniapp_movies_error', { error: (err as Error).message });
+    res.status(502).json({ ok: false, error: 'Could not load movie catalog right now.' });
+  }
+});
+
+// 8. Protected watch endpoint (verifies initData + live subscription + exact per-movie Telegram post URL)
+const miniAppWatchSchema = z.object({
+  initData: z.string().min(1).max(8192),
+  movieId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+});
+
+app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response) => {
+  const parsed = miniAppWatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid watch request.' });
+    return;
+  }
+  const verified = validateTelegramInitData(parsed.data.initData, TELEGRAM_BOT_TOKEN);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  try {
+    const sub = await checkUserSubscriptions(botDeps, verified.user.id);
+    if (!sub.subscribedAll) {
+      res.status(403).json({
+        ok: false,
+        error: 'Mandatory channel subscription required.',
+        missing: sub.missing.map((ch) => ({
+          id: ch.id,
+          title: ch.title,
+          channelId: ch.channelId,
+          inviteUrl: ch.inviteUrl,
+        })),
+        hasConfigErrors: sub.configErrors.length > 0,
+      });
+      return;
+    }
+
+    const movies = await loadMiniAppMovies();
+    const movie = movies.find((m) => m.id === parsed.data.movieId);
+    if (!movie) {
+      res.status(404).json({ ok: false, error: 'Film topilmadi / Фильм не найден.' });
+      return;
+    }
+
+    const parsedPost = parseTelegramPostUrlStrict(movie.telegramPostUrl);
+    if (!parsedPost) {
+      res.status(422).json({
+        ok: false,
+        error: 'Ushbu film uchun toʻgʻri Telegram post havolasi kiritilmagan / Для этого фильма не указана корректная ссылка на пост в Telegram.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      movieId: movie.id,
+      url: parsedPost.normalizedUrl,
+    });
+  } catch (err) {
+    logBot('error', 'miniapp_watch_error', { error: (err as Error).message });
+    res.status(502).json({ ok: false, error: 'Temporary error verifying movie link.' });
+  }
 });
 
 // Subscription check endpoint (real Telegram getChatMember)

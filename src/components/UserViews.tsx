@@ -37,6 +37,7 @@ interface FavoritesViewProps {
   categories: Category[];
   onSignIn: () => void;
   onOpenMovie: (m: Movie) => void;
+  onWatchMovie?: (m: Movie) => void;
   onToggleFavorite: (m: Movie) => void;
 }
 
@@ -50,6 +51,7 @@ export function FavoritesView({
   categories,
   onSignIn,
   onOpenMovie,
+  onWatchMovie,
   onToggleFavorite,
 }: FavoritesViewProps) {
   const favMovies = useMemo(
@@ -96,6 +98,7 @@ export function FavoritesView({
               categories={categories}
               isFavorite
               onOpen={onOpenMovie}
+              onWatch={onWatchMovie}
               onToggleFavorite={onToggleFavorite}
             />
           ))}
@@ -116,6 +119,7 @@ interface TopMoviesViewProps {
   categories: Category[];
   favoriteIds: Set<string>;
   onOpenMovie: (m: Movie) => void;
+  onWatchMovie?: (m: Movie) => void;
   onToggleFavorite: (m: Movie) => void;
 }
 
@@ -127,6 +131,7 @@ export function TopMoviesView({
   categories,
   favoriteIds,
   onOpenMovie,
+  onWatchMovie,
   onToggleFavorite,
 }: TopMoviesViewProps) {
   const [tab, setTab] = useState<TopTab>('weekly');
@@ -220,6 +225,7 @@ export function TopMoviesView({
               categories={categories}
               isFavorite={favoriteIds.has(m.id)}
               onOpen={onOpenMovie}
+              onWatch={onWatchMovie}
               onToggleFavorite={onToggleFavorite}
               rank={idx + 1}
             />
@@ -239,6 +245,7 @@ interface RatingsViewProps {
   favoriteIds: Set<string>;
   userStarsByMovie: Map<string, number>;
   onOpenMovie: (m: Movie) => void;
+  onWatchMovie?: (m: Movie) => void;
   onToggleFavorite: (m: Movie) => void;
 }
 
@@ -250,6 +257,7 @@ export function RatingsView({
   favoriteIds,
   userStarsByMovie,
   onOpenMovie,
+  onWatchMovie,
   onToggleFavorite,
 }: RatingsViewProps) {
   const [filter, setFilter] = useState<'all' | 'mine'>('all');
@@ -318,6 +326,7 @@ export function RatingsView({
                 categories={categories}
                 isFavorite={favoriteIds.has(m.id)}
                 onOpen={onOpenMovie}
+                onWatch={onWatchMovie}
                 onToggleFavorite={onToggleFavorite}
                 rank={filter === 'all' ? idx + 1 : undefined}
               />

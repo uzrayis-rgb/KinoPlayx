@@ -51,7 +51,8 @@ service cloud.firestore {
       return url is string && url.size() <= 600 && (
         url.size() == 0 ||
         url.matches('^https://.*') ||
-        url.matches('^/src/assets/.*')
+        url.matches('^/src/assets/.*') ||
+        url.matches('^/api/posters/[a-zA-Z0-9_\\-]+\\.(jpg|png|webp)$')
       );
     }
 

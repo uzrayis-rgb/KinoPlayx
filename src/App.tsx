@@ -71,6 +71,8 @@ import {
   TopMoviesView,
 } from './components/UserViews';
 import { SubscriptionGate } from './components/SubscriptionGate';
+import { TelegramLaunchScreen } from './components/TelegramLaunchScreen';
+import { parseTelegramPostUrl } from './lib/types';
 import {
   getTelegramInitData,
   hapticImpact,
@@ -147,6 +149,15 @@ function PlayxApp() {
   const [miniAppConfigErrors, setMiniAppConfigErrors] = useState(false);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);
   const [verifyingSub, setVerifyingSub] = useState(false);
+  const [botUsername, setBotUsername] = useState('');
+  const [adminMode, setAdminMode] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return p.get('admin') === '1' || p.get('panel') === 'admin';
+    } catch {
+      return false;
+    }
+  });
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -292,6 +303,49 @@ function PlayxApp() {
     }
   }, []);
 
+  const loadProtectedMiniAppCatalog = useCallback(async () => {
+    const initData = getTelegramInitData();
+    if (!initData) return;
+    setLoadingCatalog(true);
+    try {
+      const resp = await fetch('/api/miniapp/movies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initData }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        movies?: Movie[];
+        categories?: Category[];
+        missing?: MissingMandatoryChannel[];
+        hasConfigErrors?: boolean;
+        error?: string;
+      };
+      if (resp.status === 403) {
+        setMiniAppAllowed(false);
+        setMiniAppMissingChannels(data.missing || []);
+        setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
+        setMovies([]);
+        return;
+      }
+      if (!resp.ok || !data.ok) {
+        notify(data.error || t.common.error, true);
+        return;
+      }
+      setMovies(data.movies || []);
+      setCategories(data.categories || []);
+    } catch {
+      notify(
+        lang === 'uz'
+          ? 'Katalogni yuklashda tarmoq xatoligi yuz berdi.'
+          : 'Ошибка сети при загрузке каталога.',
+        true
+      );
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, [lang, notify, t.common.error]);
+
   const loadPublicCatalog = useCallback(async () => {
     setLoadingCatalog(true);
     try {
@@ -320,10 +374,33 @@ function PlayxApp() {
     }
   }, []);
 
+  // Load public bot username from health endpoint for the Telegram launch screen
+  useEffect(() => {
+    void fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { botUsername?: string } | null) => {
+        if (d?.botUsername) setBotUsername(d.botUsername);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     void testFirestoreConnection();
-    void loadPublicCatalog();
-  }, [loadPublicCatalog]);
+    if (isInTelegramMiniApp()) {
+      return;
+    }
+    if (adminMode || isAdmin) {
+      void loadPublicCatalog();
+    } else {
+      setLoadingCatalog(false);
+    }
+  }, [adminMode, isAdmin, loadPublicCatalog]);
+
+  useEffect(() => {
+    if (inMiniApp && miniAppAllowed && !miniAppChecking) {
+      void loadProtectedMiniAppCatalog();
+    }
+  }, [inMiniApp, miniAppAllowed, miniAppChecking, loadProtectedMiniAppCatalog]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -464,9 +541,76 @@ function PlayxApp() {
   );
 
   const handleWatchTelegram = useCallback(
-    (movie: Movie) => {
-      if (!openTelegramLinkSafe(movie.telegramPostUrl)) {
-        notify(t.common.error, true);
+    async (movie: Movie) => {
+      const invalidMsg =
+        lang === 'uz'
+          ? 'Bu film uchun toʻgʻri Telegram post havolasi kiritilmagan.'
+          : 'Для этого фильма не указана корректная ссылка на пост в Telegram.';
+
+      // Inside Mini App: strictly verify subscription & exact post URL on backend first
+      if (inMiniApp) {
+        const initData = getTelegramInitData();
+        if (!initData) {
+          notify(t.common.error, true);
+          return;
+        }
+        try {
+          const resp = await fetch('/api/miniapp/watch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData, movieId: movie.id }),
+          });
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            url?: string;
+            error?: string;
+            missing?: MissingMandatoryChannel[];
+            hasConfigErrors?: boolean;
+          };
+          if (resp.status === 403) {
+            hapticNotify('warning');
+            setMiniAppAllowed(false);
+            setMiniAppMissingChannels(data.missing || []);
+            setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
+            notify(
+              lang === 'uz'
+                ? 'Avval barcha majburiy kanallarga aʼzo boʻling.'
+                : 'Сначала подпишитесь на все обязательные каналы.',
+              true
+            );
+            return;
+          }
+          if (!resp.ok || !data.ok || !data.url) {
+            hapticNotify('error');
+            notify(data.error || invalidMsg, true);
+            return;
+          }
+          if (!openTelegramLinkSafe(data.url)) {
+            notify(invalidMsg, true);
+            return;
+          }
+          hapticImpact('medium');
+          void recordMovieEvent(movie.id, 'telegram_open');
+          setMovies((prev) =>
+            prev.map((m) =>
+              m.id === movie.id ? { ...m, telegramOpensCount: m.telegramOpensCount + 1 } : m
+            )
+          );
+        } catch {
+          notify(
+            lang === 'uz'
+              ? 'Tarmoq xatoligi. Qayta urinib koʻring.'
+              : 'Ошибка сети. Попробуйте ещё раз.',
+            true
+          );
+        }
+        return;
+      }
+
+      // Admin preview outside Mini App: still require a strict individual post URL
+      const parsedPost = parseTelegramPostUrl(movie.telegramPostUrl);
+      if (!parsedPost || !openTelegramLinkSafe(parsedPost.normalizedUrl)) {
+        notify(invalidMsg, true);
         return;
       }
       hapticImpact('medium');
@@ -477,7 +621,7 @@ function PlayxApp() {
         )
       );
     },
-    [notify, t.common.error]
+    [inMiniApp, lang, notify, t.common.error]
   );
 
   const handleToggleFavorite = useCallback(
@@ -757,6 +901,57 @@ function PlayxApp() {
     );
   }
 
+  // Outside Telegram: do NOT serve a separate public website catalog.
+  // Show a minimal launch screen linking to Telegram, or Admin panel when explicitly opened.
+  if (!inMiniApp && !adminMode && !isAdmin) {
+    return (
+      <TelegramLaunchScreen
+        lang={lang}
+        botUsername={botUsername || settings.botUsername}
+        onChangeLang={handleChangeLang}
+        onOpenAdmin={() => {
+          setAdminMode(true);
+          setActiveNav('admin');
+        }}
+      />
+    );
+  }
+
+  if (!inMiniApp && adminMode && !isAdmin) {
+    return (
+      <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6">
+        <div className="max-w-sm w-full rounded-2xl bg-[#111115] border border-[#26262F] p-7 text-center">
+          <div className="font-display text-2xl font-bold tracking-wider mb-2">
+            PLAYX <span className="text-[#C81E2B]">KINO</span>
+          </div>
+          <h1 className="text-base font-semibold text-[#F5F5F7]">
+            {lang === 'uz' ? 'Admin panelga kirish' : 'Вход в админ-панель'}
+          </h1>
+          <p className="mt-2 text-xs text-[#9A9AA6]">
+            {lang === 'uz'
+              ? 'Katalog, posterlar va majburiy kanallarni boshqarish uchun administrator akkaunti bilan kiring.'
+              : 'Войдите с аккаунтом администратора для управления каталогом, постерами и каналами.'}
+          </p>
+          <button
+            type="button"
+            disabled={!authReady || signingIn}
+            onClick={() => void handleSignIn()}
+            className="mt-6 w-full min-h-[46px] px-5 py-3 bg-[#C81E2B] hover:bg-[#A81622] text-white text-sm font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-60"
+          >
+            {signingIn ? t.auth.signingIn : t.auth.signIn}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminMode(false)}
+            className="mt-3 text-xs text-[#9A9AA6] hover:text-[#F5F5F7] cursor-pointer"
+          >
+            {lang === 'uz' ? '← Orqaga' : '← Назад'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#08080A] text-[#F5F5F7] pb-16 lg:pb-0">
       {/* Header — clean single-row 3-zone layout */}
@@ -833,6 +1028,14 @@ function PlayxApp() {
                 className="px-3.5 py-1.5 bg-[#18181F] border border-[#26262F] hover:border-[#D4A84F]/60 text-xs font-semibold text-[#F5F5F7] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {userProfile.displayName.split(' ')[0]}
+              </button>
+            ) : inMiniApp && miniAppUser ? (
+              <button
+                type="button"
+                onClick={() => setActiveNav('profile')}
+                className="px-3.5 py-1.5 bg-[#18181F] border border-[#26262F] text-xs font-semibold text-[#F5F5F7] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {miniAppUser.firstName}
               </button>
             ) : (
               <button
@@ -1201,7 +1404,7 @@ function PlayxApp() {
                     <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F5F7] mb-5">
                       {t.sections.featured}
                     </h2>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                       {featuredMovies.map((m) => (
                         <MovieCard
                           key={m.id}
@@ -1210,6 +1413,7 @@ function PlayxApp() {
                           categories={categories}
                           isFavorite={favoriteIds.has(m.id)}
                           onOpen={handleOpenMovie}
+                          onWatch={(mv) => void handleWatchTelegram(mv)}
                           onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                         />
                       ))}
@@ -1221,7 +1425,7 @@ function PlayxApp() {
                   <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F5F7] mb-5">
                     {t.sections.newReleases}
                   </h2>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                     {newReleases.map((m) => (
                       <MovieCard
                         key={m.id}
@@ -1230,6 +1434,7 @@ function PlayxApp() {
                         categories={categories}
                         isFavorite={favoriteIds.has(m.id)}
                         onOpen={handleOpenMovie}
+                        onWatch={(mv) => void handleWatchTelegram(mv)}
                         onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                       />
                     ))}
@@ -1240,7 +1445,7 @@ function PlayxApp() {
                   <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F5F7] mb-5">
                     {t.sections.popular}
                   </h2>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                     {popularMovies.map((m) => (
                       <MovieCard
                         key={m.id}
@@ -1249,6 +1454,7 @@ function PlayxApp() {
                         categories={categories}
                         isFavorite={favoriteIds.has(m.id)}
                         onOpen={handleOpenMovie}
+                        onWatch={(mv) => void handleWatchTelegram(mv)}
                         onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                       />
                     ))}
@@ -1260,7 +1466,7 @@ function PlayxApp() {
                     <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F5F7] mb-5">
                       {t.sections.topRated}
                     </h2>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                       {topRatedMovies.map((m) => (
                         <MovieCard
                           key={m.id}
@@ -1269,6 +1475,7 @@ function PlayxApp() {
                           categories={categories}
                           isFavorite={favoriteIds.has(m.id)}
                           onOpen={handleOpenMovie}
+                          onWatch={(mv) => void handleWatchTelegram(mv)}
                           onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                         />
                       ))}
@@ -1290,7 +1497,7 @@ function PlayxApp() {
                         {t.movie.goToPremium}
                       </button>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                       {premiumMovies.map((m) => (
                         <MovieCard
                           key={m.id}
@@ -1299,6 +1506,7 @@ function PlayxApp() {
                           categories={categories}
                           isFavorite={favoriteIds.has(m.id)}
                           onOpen={handleOpenMovie}
+                          onWatch={(mv) => void handleWatchTelegram(mv)}
                           onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                         />
                       ))}
@@ -1405,7 +1613,7 @@ function PlayxApp() {
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-5">
                   {pagedMovies.map((m) => (
                     <MovieCard
                       key={m.id}
@@ -1414,6 +1622,7 @@ function PlayxApp() {
                       categories={categories}
                       isFavorite={favoriteIds.has(m.id)}
                       onOpen={handleOpenMovie}
+                      onWatch={(mv) => void handleWatchTelegram(mv)}
                       onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
                     />
                   ))}
@@ -1507,6 +1716,7 @@ function PlayxApp() {
             categories={categories}
             onSignIn={() => void handleSignIn()}
             onOpenMovie={handleOpenMovie}
+            onWatchMovie={(mv) => void handleWatchTelegram(mv)}
             onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
           />
         ) : null}
@@ -1520,6 +1730,7 @@ function PlayxApp() {
             categories={categories}
             favoriteIds={favoriteIds}
             onOpenMovie={handleOpenMovie}
+            onWatchMovie={(mv) => void handleWatchTelegram(mv)}
             onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
           />
         ) : null}
@@ -1533,6 +1744,7 @@ function PlayxApp() {
             favoriteIds={favoriteIds}
             userStarsByMovie={userStarsByMovie}
             onOpenMovie={handleOpenMovie}
+            onWatchMovie={(mv) => void handleWatchTelegram(mv)}
             onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
           />
         ) : null}
@@ -1706,7 +1918,7 @@ function PlayxApp() {
           onClose={() => setSelectedMovie(null)}
           onToggleFavorite={(mv) => void handleToggleFavorite(mv)}
           onRate={handleRateMovie}
-          onWatchTelegram={handleWatchTelegram}
+          onWatchTelegram={(mv) => void handleWatchTelegram(mv)}
           onGoPremium={() => {
             setSelectedMovie(null);
             setActiveNav('premium');

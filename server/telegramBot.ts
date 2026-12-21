@@ -692,6 +692,37 @@ function normalizeCommand(text: string): string {
   return text.trim().split(/\s+/)[0].replace(/@[a-zA-Z0-9_]+$/, '').toLowerCase();
 }
 
+function buildMiniAppLauncher(appUrl: string, lang: BotLang): {
+  text: string;
+  reply_markup?: { inline_keyboard: InlineButton[][] };
+} {
+  if (!appUrl || !isSafeHttpsUrl(appUrl)) {
+    return {
+      text:
+        lang === 'uz'
+          ? 'PLAYX KINO Mini App tez orada ishga tushadi. Serverda HTTPS APP_URL sozlanganligini tekshiring.'
+          : 'PLAYX KINO Mini App скоро будет доступен. Проверьте настройку HTTPS APP_URL на сервере.',
+    };
+  }
+
+  return {
+    text:
+      lang === 'uz'
+        ? "PLAYX KINO’ga xush kelibsiz!\n\nFilmlarni ko‘rish uchun quyidagi tugma orqali Mini App’ni oching."
+        : 'Добро пожаловать в PLAYX KINO!\n\nОткройте Mini App по кнопке ниже, чтобы смотреть фильмы.',
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: lang === 'uz' ? '🎬 PLAYX KINO’ni ochish' : '🎬 Открыть PLAYX KINO',
+            web_app: { url: appUrl },
+          },
+        ],
+      ],
+    },
+  };
+}
+
 export async function handleTelegramUpdate(
   deps: BotDependencies,
   update: TelegramUpdate
@@ -706,15 +737,14 @@ export async function handleTelegramUpdate(
   }
 
   try {
-    // 2. Callback Query Handling (Inline Buttons)
+    // 2. Callback query: acknowledge and reply only with the Mini App launch button
     if (update.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat.id;
       const userId = cb.from.id;
-      const data = cb.data || '';
 
+      await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
       if (!chatId) {
-        await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id });
         return { status: 'ignored_no_chat' };
       }
 
@@ -727,228 +757,25 @@ export async function handleTelegramUpdate(
         languageCode: cb.from.language_code,
       });
 
-      // Language selection is always allowed before subscription gate
-      if (data === 'lang_uz' || data === 'lang_ru') {
-        const nextLang: BotLang = data === 'lang_uz' ? 'uz' : 'ru';
-        const updated = (await deps.store.setLanguage(userId, nextLang)) || {
-          ...user,
-          language: nextLang,
-          hasSelectedLanguage: true,
-        };
-        await deps.telegramCall('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: nextLang === 'uz' ? "O'zbekcha tanlandi" : 'Выбран русский язык',
-        });
-
-        // After selecting language, check mandatory subscription
-        const sub = await checkUserSubscriptions(deps, userId);
-        if (!sub.subscribedAll) {
-          const prompt = buildSubscriptionPrompt(sub.missing, nextLang);
-          await deps.telegramCall('sendMessage', { chat_id: chatId, ...prompt });
-          return { status: 'lang_set_subscription_required' };
-        }
-        await sendMainMenu(deps, chatId, updated, !user.hasSelectedLanguage);
-        return { status: 'lang_set_menu_shown' };
-      }
-
-      if (data === 'menu_lang') {
-        await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id });
-        await sendLanguagePicker(deps, chatId, user.firstName, false);
-        return { status: 'menu_lang_shown' };
-      }
-
-      // Subscription verification button (always performs live getChatMember)
-      if (data === 'check_sub') {
-        const sub = await checkUserSubscriptions(deps, userId);
-        if (sub.subscribedAll) {
-          await deps.telegramCall('answerCallbackQuery', {
-            callback_query_id: cb.id,
-            text: user.language === 'uz' ? 'Obuna tasdiqlandi!' : 'Подписка подтверждена!',
-          });
-          await sendMainMenu(deps, chatId, { ...user, isVerifiedMember: true }, false);
-          return { status: 'sub_verified' };
-        }
-        await deps.telegramCall('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text:
-            user.language === 'uz'
-              ? "Hali barcha kanallarga a'zo bo'lmadingiz."
-              : 'Вы ещё не подписаны на все обязательные каналы.',
-          show_alert: true,
-        });
-        const prompt = buildSubscriptionPrompt(sub.missing, user.language);
-        await deps.telegramCall('sendMessage', { chat_id: chatId, ...prompt });
-        return { status: 'sub_missing' };
-      }
-
-      // Check subscription before unlocking catalog buttons
-      const sub = await checkUserSubscriptions(deps, userId);
-      if (!sub.subscribedAll) {
-        await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id });
-        const prompt = buildSubscriptionPrompt(sub.missing, user.language);
-        await deps.telegramCall('sendMessage', { chat_id: chatId, ...prompt });
-        return { status: 'blocked_sub' };
-      }
-
-      await deps.telegramCall('answerCallbackQuery', { callback_query_id: cb.id });
-
-      if (data === 'menu_home') {
-        await sendMainMenu(deps, chatId, user, false);
-        return { status: 'menu_home' };
-      }
-      if (data === 'menu_search') {
-        await sendSearchPrompt(deps, chatId, user.language);
-        return { status: 'menu_search' };
-      }
-      if (data === 'menu_categories') {
-        await sendCategoriesMenu(deps, chatId, user.language);
-        return { status: 'menu_categories' };
-      }
-      if (data === 'menu_top') {
-        await sendTopMoviesMenu(deps, chatId, user.language);
-        return { status: 'menu_top' };
-      }
-      if (data === 'menu_favorites') {
-        await sendFavoritesMenu(deps, chatId, user);
-        return { status: 'menu_favorites' };
-      }
-      if (data === 'menu_profile') {
-        await sendProfileMenu(deps, chatId, user);
-        return { status: 'menu_profile' };
-      }
-      if (data === 'menu_premium') {
-        await sendPremiumMenu(deps, chatId, user);
-        return { status: 'menu_premium' };
-      }
-
-      if (data.startsWith('cat:')) {
-        const slug = data.slice(4);
-        const [cats, movies] = await Promise.all([deps.loadCategories(), deps.loadMovies()]);
-        const cat = cats.find((c) => c.slug === slug || c.id === slug);
-        const filtered = movies.filter(
-          (m) => m.categoryIds.includes(slug) || (cat ? m.categoryIds.includes(cat.id) : false)
-        );
-        if (filtered.length === 0) {
-          await deps.telegramCall('sendMessage', {
-            chat_id: chatId,
-            text:
-              user.language === 'uz'
-                ? 'Bu kategoriyada hozircha filmlar yoʻq.'
-                : 'В этой категории пока нет фильмов.',
-            reply_markup: {
-              inline_keyboard: buildBackRow(user.language, {
-                text: user.language === 'uz' ? 'Kategoriyalar' : 'Категории',
-                callback_data: 'menu_categories',
-              }),
-            },
-          });
-          return { status: 'cat_empty' };
-        }
-        const rows: InlineButton[][] = filtered.slice(0, 10).map((m) => [
-          {
-            text: `${m.code} — ${(user.language === 'uz' ? m.titleUz : m.titleRu).slice(0, 32)}`,
-            callback_data: `movie:${m.id.slice(0, 48)}`,
-          },
-        ]);
-        rows.push(
-          ...buildBackRow(user.language, {
-            text: user.language === 'uz' ? 'Kategoriyalar' : 'Категории',
-            callback_data: 'menu_categories',
-          })
-        );
-        const catTitle = cat
-          ? user.language === 'uz'
-            ? cat.nameUz
-            : cat.nameRu
-          : slug;
-        await deps.telegramCall('sendMessage', {
-          chat_id: chatId,
-          text: `${catTitle} (${filtered.length}):`,
-          reply_markup: { inline_keyboard: rows },
-        });
-        return { status: 'cat_list' };
-      }
-
-      if (data.startsWith('movie:')) {
-        const movieId = data.slice(6);
-        const movies = await deps.loadMovies();
-        const found = movies.find((m) => m.id === movieId);
-        if (!found) {
-          await deps.telegramCall('sendMessage', {
-            chat_id: chatId,
-            text:
-              user.language === 'uz'
-                ? 'Film topilmadi yoki katalogdan oʻchirilgan.'
-                : 'Фильм не найден или удалён из каталога.',
-            reply_markup: { inline_keyboard: buildBackRow(user.language) },
-          });
-          return { status: 'movie_not_found' };
-        }
-        const isFav = user.favoriteMovieIds.includes(found.id);
-        await deps.telegramCall('sendMessage', {
-          chat_id: chatId,
-          ...formatMovieCard(found, user.language, isFav),
-        });
-        return { status: 'movie_shown' };
-      }
-
-      if (data.startsWith('fav_add:') || data.startsWith('fav_rem:')) {
-        const isAdd = data.startsWith('fav_add:');
-        const movieId = data.slice(8);
-        const updatedUser = isAdd
-          ? await deps.store.addFavorite(userId, movieId)
-          : await deps.store.removeFavorite(userId, movieId);
-        const note = isAdd
-          ? user.language === 'uz'
-            ? 'Saralanganlarga qoʻshildi.'
-            : 'Добавлено в избранное.'
-          : user.language === 'uz'
-          ? 'Saralanganlardan oʻchirildi.'
-          : 'Удалено из избранного.';
-        await deps.telegramCall('sendMessage', {
-          chat_id: chatId,
-          text: note,
-          reply_markup: {
-            inline_keyboard: buildBackRow(updatedUser?.language || user.language, {
-              text: user.language === 'uz' ? 'Saralanganlar' : 'Избранное',
-              callback_data: 'menu_favorites',
-            }),
-          },
-        });
-        return { status: isAdd ? 'fav_added' : 'fav_removed' };
-      }
-
-      return { status: 'callback_unhandled' };
+      const launcher = buildMiniAppLauncher(deps.appUrl, user.language);
+      await deps.telegramCall('sendMessage', {
+        chat_id: chatId,
+        ...launcher,
+      });
+      return { status: 'miniapp_launcher_shown' };
     }
 
-    // 3. Message Handling
+    // 3. Message handling: /start and every other message return only the Mini App launch button
     const msg = update.message;
     if (!msg?.from) return { status: 'ignored_no_sender' };
+
     const chatId = msg.chat.id;
     const userId = msg.from.id;
     const rawText = (msg.text || '').trim();
+    const startParsed: { isStart: boolean; referralParam?: string } = rawText
+      ? parseStartCommand(rawText)
+      : { isStart: false };
 
-    if (!rawText) {
-      const { user } = await deps.store.upsertUserOnActivity({
-        telegramUserId: userId,
-        chatId,
-        firstName: msg.from.first_name,
-        lastName: msg.from.last_name,
-        username: msg.from.username,
-        languageCode: msg.from.language_code,
-      });
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        text:
-          user.language === 'uz'
-            ? 'Film kodini yoki nomini matn koʻrinishida yuboring.'
-            : 'Отправьте код или название фильма текстовым сообщением.',
-        reply_markup: buildMainMenuKeyboard(user.language, deps.appUrl),
-      });
-      return { status: 'non_text_prompted' };
-    }
-
-    const startParsed = parseStartCommand(rawText);
     const { user, isNew } = await deps.store.upsertUserOnActivity({
       telegramUserId: userId,
       chatId,
@@ -960,146 +787,38 @@ export async function handleTelegramUpdate(
       referralParam: startParsed.referralParam,
     });
 
-    const cmd = normalizeCommand(rawText);
+    const lang: BotLang =
+      user.hasSelectedLanguage
+        ? user.language
+        : msg.from.language_code?.toLowerCase().startsWith('ru')
+        ? 'ru'
+        : user.language || 'uz';
 
-    // /start MUST ALWAYS respond immediately and never stay silent!
-    if (startParsed.isStart) {
-      deps.log('info', 'bot_start', {
-        userId,
-        isNew,
-        hasLang: user.hasSelectedLanguage,
-        startCount: user.startCount,
-      });
+    const launcher = buildMiniAppLauncher(deps.appUrl, lang);
+    await deps.telegramCall('sendMessage', {
+      chat_id: chatId,
+      ...launcher,
+    });
 
-      // First-time user: greet & ask for language preference
-      if (!user.hasSelectedLanguage) {
-        await sendLanguagePicker(deps, chatId, user.firstName, isNew);
-        return { status: 'start_lang_prompt' };
-      }
+    deps.log('info', startParsed.isStart ? 'bot_start_minimal' : 'bot_message_redirected_to_miniapp', {
+      userId,
+      isNew,
+      lang,
+    });
 
-      // Returning user: check mandatory subscription; do NOT re-ask if already joined
-      const sub = await checkUserSubscriptions(deps, userId);
-      if (!sub.subscribedAll) {
-        const prompt = buildSubscriptionPrompt(sub.missing, user.language);
-        await deps.telegramCall('sendMessage', { chat_id: chatId, ...prompt });
-        return { status: 'start_sub_required' };
-      }
-
-      await sendMainMenu(deps, chatId, user, isNew);
-      return { status: 'start_menu_shown' };
-    }
-
-    // /lang always works regardless of subscription status
-    if (cmd === '/lang') {
-      await sendLanguagePicker(deps, chatId, user.firstName, false);
-      return { status: 'cmd_lang' };
-    }
-
-    // Gate all catalog commands & searches behind real mandatory subscription check
-    const sub = await checkUserSubscriptions(deps, userId);
-    if (!sub.subscribedAll) {
-      const prompt = buildSubscriptionPrompt(sub.missing, user.language);
-      await deps.telegramCall('sendMessage', { chat_id: chatId, ...prompt });
-      return { status: 'cmd_blocked_sub' };
-    }
-
-    if (cmd === '/search') {
-      await sendSearchPrompt(deps, chatId, user.language);
-      return { status: 'cmd_search' };
-    }
-    if (cmd === '/categories') {
-      await sendCategoriesMenu(deps, chatId, user.language);
-      return { status: 'cmd_categories' };
-    }
-    if (cmd === '/top') {
-      await sendTopMoviesMenu(deps, chatId, user.language);
-      return { status: 'cmd_top' };
-    }
-    if (cmd === '/favorites') {
-      await sendFavoritesMenu(deps, chatId, user);
-      return { status: 'cmd_favorites' };
-    }
-    if (cmd === '/profile') {
-      await sendProfileMenu(deps, chatId, user);
-      return { status: 'cmd_profile' };
-    }
-    if (cmd === '/premium') {
-      await sendPremiumMenu(deps, chatId, user);
-      return { status: 'cmd_premium' };
-    }
-    if (cmd === '/help') {
-      await sendMainMenu(deps, chatId, user, false);
-      return { status: 'cmd_help' };
-    }
-
-    // Unknown slash command fallback (never stay silent)
-    if (rawText.startsWith('/')) {
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        text:
-          user.language === 'uz'
-            ? "Noma'lum buyruq. Quyidagi menyudan foydalaning yoki film nomini yuboring."
-            : 'Неизвестная команда. Используйте меню ниже или отправьте название фильма.',
-        reply_markup: buildMainMenuKeyboard(user.language, deps.appUrl),
-      });
-      return { status: 'unknown_cmd' };
-    }
-
-    // Movie Search: exact code first, then partial title in UZ & RU
-    await deps.store.incrementSearchCount(userId);
-    const movies = await deps.loadMovies();
-    const upper = rawText.toUpperCase();
-    const byCode = movies.find((m) => m.code.toUpperCase() === upper);
-    if (byCode) {
-      const isFav = user.favoriteMovieIds.includes(byCode.id);
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        ...formatMovieCard(byCode, user.language, isFav),
-      });
-      return { status: 'search_code_hit' };
-    }
-
-    const q = rawText.toLowerCase();
-    const matches = movies
-      .filter(
-        (m) =>
-          m.titleUz.toLowerCase().includes(q) ||
-          m.titleRu.toLowerCase().includes(q)
-      )
-      .slice(0, 5);
-
-    if (matches.length === 0) {
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        text:
-          user.language === 'uz'
-            ? `"${rawText}" bo'yicha film topilmadi. Boshqa nom yoki aniq kod yuboring.`
-            : `По запросу «${rawText}» фильмы не найдены. Попробуйте другое название или точный код.`,
-        reply_markup: { inline_keyboard: buildBackRow(user.language) },
-      });
-      return { status: 'search_empty' };
-    }
-
-    for (const m of matches) {
-      const isFav = user.favoriteMovieIds.includes(m.id);
-      await deps.telegramCall('sendMessage', {
-        chat_id: chatId,
-        ...formatMovieCard(m, user.language, isFav),
-      });
-    }
-    return { status: 'search_title_hits' };
+    return { status: startParsed.isStart ? 'start_miniapp_shown' : 'redirected_to_miniapp' };
   } catch (err) {
     deps.log('error', 'update_handler_exception', {
       updateId: update.update_id,
       error: (err as Error).message,
     });
-    // Guarantee user receives a helpful response instead of silence on unexpected error
     const fallbackChatId = update.message?.chat.id || update.callback_query?.message?.chat.id;
     if (fallbackChatId) {
+      const fallbackLauncher = buildMiniAppLauncher(deps.appUrl, 'uz');
       await deps
         .telegramCall('sendMessage', {
           chat_id: fallbackChatId,
-          text: "Vaqtinchalik xatolik yuz berdi. /start buyrug'ini qayta yuboring.\nПроизошла временная ошибка. Попробуйте отправить /start снова.",
+          ...fallbackLauncher,
         })
         .catch(() => {});
     }

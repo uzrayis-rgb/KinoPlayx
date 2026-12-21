@@ -24,6 +24,7 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  Upload,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -209,6 +210,7 @@ export function AdminDashboard({
   const [isPremiumOnly, setIsPremiumOnly] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [savingMovie, setSavingMovie] = useState(false);
+  const [uploadingPoster, setUploadingPoster] = useState(false);
 
   // Category form state
   const [catSlug, setCatSlug] = useState('');
@@ -380,6 +382,72 @@ export function AdminDashboard({
     setIsPremiumOnly(m.isPremiumOnly);
     setShowPreview(false);
     setTab('addMovie');
+  };
+
+  const handlePosterFileUpload = async (file: File) => {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      onNotify(
+        lang === 'uz'
+          ? 'Faqat JPG, PNG yoki WebP rasm yuklang.'
+          : 'Загружайте только изображения JPG, PNG или WebP.',
+        true
+      );
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      onNotify(
+        lang === 'uz'
+          ? 'Rasm hajmi 10 MB dan oshmasligi kerak.'
+          : 'Размер файла не должен превышать 10 МБ.',
+        true
+      );
+      return;
+    }
+    setUploadingPoster(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const img = new Image();
+        const objectUrl = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(objectUrl);
+          const maxWidth = 720;
+          const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.84));
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Could not read selected image'));
+        };
+        img.src = objectUrl;
+      });
+
+      const headers = await authHeaders();
+      const resp = await fetch('/api/admin/upload-poster', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dataUrl }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
+      if (!resp.ok || !data.ok || !data.url) {
+        onNotify(data.error || t.common.error, true);
+        return;
+      }
+      setPosterUrl(data.url);
+      onNotify(lang === 'uz' ? 'Poster yuklandi.' : 'Постер загружен.');
+    } catch (err) {
+      onNotify((err as Error).message || t.common.error, true);
+    } finally {
+      setUploadingPoster(false);
+    }
   };
 
   const handleSaveMovie = async (e: React.FormEvent) => {
@@ -1149,16 +1217,51 @@ export function AdminDashboard({
                     className="w-full px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm font-mono text-[#D4A84F] focus:outline-none focus:border-[#D4A84F]"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs text-[#9A9AA6] mb-1.5">Poster URL (HTTPS)</label>
-                  <input
-                    type="text"
-                    value={posterUrl}
-                    onChange={(e) => setPosterUrl(e.target.value)}
-                    placeholder="https://..."
-                    maxLength={600}
-                    className="w-full px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm text-[#F5F5F7] focus:outline-none focus:border-[#D4A84F]"
-                  />
+                <div className="md:col-span-2">
+                  <label className="block text-xs text-[#9A9AA6] mb-1.5">
+                    {lang === 'uz' ? 'Film posteri (yuklash yoki URL)' : 'Постер фильма (загрузка или URL)'}
+                  </label>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {posterUrl ? (
+                      <div className="w-12 h-16 rounded-lg overflow-hidden border border-[#26262F] shrink-0 bg-[#08080A]">
+                        <MoviePoster src={posterUrl} alt={titleUz || 'Poster'} code={movieCode} />
+                      </div>
+                    ) : null}
+                    <input
+                      type="text"
+                      value={posterUrl}
+                      onChange={(e) => setPosterUrl(e.target.value)}
+                      placeholder="https://... / /api/posters/..."
+                      maxLength={600}
+                      className="flex-1 min-w-[200px] px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm text-[#F5F5F7] focus:outline-none focus:border-[#D4A84F]"
+                    />
+                    <label
+                      className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#D4A84F]/60 bg-[#18181F] hover:bg-[#26262F] text-[#D4A84F] text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                        uploadingPoster ? 'opacity-60 pointer-events-none' : ''
+                      }`}
+                    >
+                      <Upload className="w-4 h-4" />
+                      <span>
+                        {uploadingPoster
+                          ? lang === 'uz'
+                            ? 'Yuklanmoqda...'
+                            : 'Загрузка...'
+                          : lang === 'uz'
+                          ? 'Poster yuklash'
+                          : 'Загрузить постер'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="sr-only"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handlePosterFileUpload(f);
+                        }}
+                      />
+                    </label>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs text-[#9A9AA6] mb-1.5">{t.movie.yearLabel}</label>
