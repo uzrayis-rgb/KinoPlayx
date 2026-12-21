@@ -63,6 +63,7 @@ import {
   type BroadcastRecord,
   type Category,
   type MandatoryChannel,
+  type MandatoryChannelType,
   type Movie,
   type MovieStatisticEvent,
   type PaymentRecord,
@@ -129,6 +130,7 @@ interface ChannelStatsResponse {
   unverifiedUsers: number;
   premiumUsers?: number;
   enabledChannelsCount: number;
+  pendingJoinRequests?: number;
 }
 
 interface ChannelDiagnostic {
@@ -203,6 +205,7 @@ export function AdminDashboard({
   const [releaseYear, setReleaseYear] = useState(String(new Date().getFullYear()));
   const [durationMinutes, setDurationMinutes] = useState('120');
   const [movieLang, setMovieLang] = useState("O'zbekcha / Русский");
+  const [movieQuality, setMovieQuality] = useState('Full HD 1080p');
   const [posterUrl, setPosterUrl] = useState('');
   const [movieCode, setMovieCode] = useState('');
   const [selectedCatIds, setSelectedCatIds] = useState<string[]>([]);
@@ -228,6 +231,7 @@ export function AdminDashboard({
   const [chId, setChId] = useState('');
   const [chUsername, setChUsername] = useState('');
   const [chInviteUrl, setChInviteUrl] = useState('');
+  const [chType, setChType] = useState<MandatoryChannelType>('public');
   const [chSortOrder, setChSortOrder] = useState('1');
   const [checkingChId, setCheckingChId] = useState<string | null>(null);
   const [chDiagnostics, setChDiagnostics] = useState<Record<string, ChannelDiagnostic>>({});
@@ -357,6 +361,7 @@ export function AdminDashboard({
     setReleaseYear(String(new Date().getFullYear()));
     setDurationMinutes('120');
     setMovieLang("O'zbekcha / Русский");
+    setMovieQuality('Full HD 1080p');
     setPosterUrl('');
     setMovieCode(generateMovieCode(new Set(movies.map((m) => m.code.toUpperCase()))));
     setSelectedCatIds([]);
@@ -375,6 +380,7 @@ export function AdminDashboard({
     setReleaseYear(String(m.releaseYear));
     setDurationMinutes(String(m.durationMinutes));
     setMovieLang(m.language);
+    setMovieQuality(m.quality || '');
     setPosterUrl(m.posterUrl);
     setMovieCode(m.code);
     setSelectedCatIds(m.categoryIds);
@@ -497,6 +503,7 @@ export function AdminDashboard({
         categoryIds: selectedCatIds.slice(0, 10),
         durationMinutes: Math.max(1, Math.min(1200, Number(durationMinutes) || 90)),
         language: movieLang.trim() || "O'zbekcha",
+        ...(movieQuality.trim() ? { quality: movieQuality.trim().slice(0, 40) } : {}),
         posterUrl: posterUrl.trim(),
         telegramChannelId: parsed.channelId,
         telegramMessageId: parsed.messageId,
@@ -583,6 +590,7 @@ export function AdminDashboard({
     setChId('');
     setChUsername('');
     setChInviteUrl('');
+    setChType('public');
     setChSortOrder(String(channels.length + 1));
   };
 
@@ -592,6 +600,7 @@ export function AdminDashboard({
     setChId(ch.channelId);
     setChUsername(ch.username || '');
     setChInviteUrl(ch.inviteUrl);
+    setChType(ch.channelType || 'public');
     setChSortOrder(String(ch.sortOrder ?? 1));
   };
 
@@ -615,6 +624,7 @@ export function AdminDashboard({
         channelId: chId.trim(),
         username: chUsername.trim().replace(/^@/, ''),
         inviteUrl: chInviteUrl.trim(),
+        channelType: chType,
         isEnabled: existing ? existing.isEnabled : true,
         sortOrder: Math.max(1, Number(chSortOrder) || channels.length + 1),
         createdAt: existing ? existing.createdAt : ts,
@@ -1287,7 +1297,7 @@ export function AdminDashboard({
                     className="w-full px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7]"
                   />
                 </div>
-                <div className="md:col-span-2">
+                <div>
                   <label className="block text-xs text-[#9A9AA6] mb-1.5">{t.movie.languageLabel}</label>
                   <input
                     type="text"
@@ -1295,6 +1305,19 @@ export function AdminDashboard({
                     onChange={(e) => setMovieLang(e.target.value)}
                     maxLength={60}
                     className="w-full px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm text-[#F5F5F7]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#9A9AA6] mb-1.5">
+                    {lang === 'uz' ? 'Sifat (Quality)' : 'Качество (Quality)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={movieQuality}
+                    onChange={(e) => setMovieQuality(e.target.value)}
+                    placeholder="Full HD 1080p / 4K UHD / HD 720p"
+                    maxLength={40}
+                    className="w-full px-3.5 py-2.5 bg-[#111115] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7]"
                   />
                 </div>
 
@@ -1503,8 +1526,8 @@ export function AdminDashboard({
                     val: channelStats?.verifiedSubscribers ?? 0,
                   },
                   {
-                    label: lang === 'uz' ? 'Obunasi kutilmoqda' : 'Не подтвердили',
-                    val: channelStats?.unverifiedUsers ?? 0,
+                    label: lang === 'uz' ? 'Kutilayotgan arizalar' : 'Ожидающие заявки',
+                    val: channelStats?.pendingJoinRequests ?? 0,
                   },
                   {
                     label: lang === 'uz' ? 'Faol kanallar' : 'Активных каналов',
@@ -1555,7 +1578,7 @@ export function AdminDashboard({
                     required
                     value={chInviteUrl}
                     onChange={(e) => setChInviteUrl(e.target.value)}
-                    placeholder="https://t.me/your_channel"
+                    placeholder="https://t.me/kanal yoki https://t.me/+invite"
                     className="flex-1 min-w-0 px-3.5 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7]"
                   />
                   <input
@@ -1568,6 +1591,35 @@ export function AdminDashboard({
                     title={lang === 'uz' ? 'Tartib raqami' : 'Порядок'}
                     className="w-20 px-3 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm font-mono text-[#F5F5F7] tabular-nums"
                   />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs text-[#9A9AA6] mb-1.5">
+                    {lang === 'uz' ? 'Kanal turi (obuna usuli)' : 'Тип канала (способ подписки)'}
+                  </label>
+                  <select
+                    value={chType}
+                    onChange={(e) => setChType(e.target.value as MandatoryChannelType)}
+                    className="w-full sm:w-80 px-3.5 py-2.5 bg-[#08080A] border border-[#26262F] rounded-lg text-sm text-[#F5F5F7]"
+                  >
+                    <option value="public">
+                      {lang === 'uz' ? 'Ochiq kanal (Public link)' : 'Открытый канал (Public)'}
+                    </option>
+                    <option value="private">
+                      {lang === 'uz' ? 'Yopiq kanal (Private invite link)' : 'Закрытый канал (Private invite)'}
+                    </option>
+                    <option value="join_request">
+                      {lang === 'uz'
+                        ? 'So‘rov orqali kanal (Join-request link)'
+                        : 'Канал по заявке (Join request)'}
+                    </option>
+                  </select>
+                  {chType === 'join_request' ? (
+                    <p className="mt-1.5 text-xs text-[#D4A84F]/90">
+                      {lang === 'uz'
+                        ? 'Ariza yuborilgani obuna hisoblanmaydi — foydalanuvchi faqat administrator tasdiqlagandan keyin filmni ko‘ra oladi.'
+                        : 'Отправленная заявка не считается подпиской — доступ откроется только после одобрения администратором.'}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="md:col-span-2 flex flex-wrap items-center gap-3">
                   <button
@@ -1611,6 +1663,20 @@ export function AdminDashboard({
                                 }`}
                               >
                                 · {ch.isEnabled ? t.common.enabled : t.common.disabled}
+                              </span>
+                              <span className="text-xs font-normal text-[#D4A84F]">
+                                ·{' '}
+                                {ch.channelType === 'join_request'
+                                  ? lang === 'uz'
+                                    ? 'So‘rovli kanal'
+                                    : 'По заявке'
+                                  : ch.channelType === 'private'
+                                  ? lang === 'uz'
+                                    ? 'Yopiq'
+                                    : 'Закрытый'
+                                  : lang === 'uz'
+                                  ? 'Ochiq'
+                                  : 'Открытый'}
                               </span>
                             </div>
                             <div className="text-xs font-mono text-[#9A9AA6] mt-0.5 break-all">

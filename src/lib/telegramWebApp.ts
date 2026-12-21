@@ -57,6 +57,7 @@ export interface MiniAppSessionUser {
   referralCount: number;
   isVerifiedMember: boolean;
   isPremium: boolean;
+  isAdmin?: boolean;
   premiumUntil: string;
   joinedAt: string;
 }
@@ -66,6 +67,8 @@ export interface MissingMandatoryChannel {
   title: string;
   channelId: string;
   inviteUrl: string;
+  channelType?: 'public' | 'private' | 'join_request';
+  status?: 'not_subscribed' | 'pending_approval' | 'config_error';
 }
 
 export function getTelegramWebApp(): TelegramWebAppInstance | null {

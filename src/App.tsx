@@ -73,6 +73,7 @@ import {
 import { SubscriptionGate } from './components/SubscriptionGate';
 import { TelegramLaunchScreen } from './components/TelegramLaunchScreen';
 import { FilmplayxLogo } from './components/FilmplayxLogo';
+import { MiniAppCatalog } from './components/MiniAppCatalog';
 import { parseTelegramPostUrl } from './lib/types';
 import {
   getTelegramInitData,
@@ -147,9 +148,13 @@ function PlayxApp() {
   const [miniAppUser, setMiniAppUser] = useState<MiniAppSessionUser | null>(null);
   const [miniAppAllowed, setMiniAppAllowed] = useState(true);
   const [miniAppMissingChannels, setMiniAppMissingChannels] = useState<MissingMandatoryChannel[]>([]);
+  const [miniAppHasPendingRequest, setMiniAppHasPendingRequest] = useState(false);
   const [miniAppConfigErrors, setMiniAppConfigErrors] = useState(false);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);
+  const [miniAppSessionError, setMiniAppSessionError] = useState<string | null>(null);
   const [verifyingSub, setVerifyingSub] = useState(false);
+  const [checkingWatchMovieId, setCheckingWatchMovieId] = useState<string | null>(null);
+  const [pendingWatchMovie, setPendingWatchMovie] = useState<Movie | null>(null);
   const [botUsername, setBotUsername] = useState('');
   const [adminMode, setAdminMode] = useState(() => {
     try {
@@ -194,13 +199,14 @@ function PlayxApp() {
     [inMiniApp, userProfile]
   );
 
-  // Initialize Telegram Mini App SDK & perform server-side initData + mandatory subscription verification
+  // Initialize Telegram Mini App SDK & authenticate initData; catalog loads immediately, subscription gate fires on Watch
   useEffect(() => {
     if (!isInTelegramMiniApp()) return;
     initTelegramMiniApp();
     setInMiniApp(true);
     setMiniAppChecking(true);
-    setMiniAppAllowed(false);
+    setMiniAppAllowed(true);
+    setMiniAppSessionError(null);
 
     const initData = getTelegramInitData();
     void fetch('/api/miniapp/session', {
@@ -213,33 +219,95 @@ function PlayxApp() {
           ok?: boolean;
           error?: string;
           user?: MiniAppSessionUser;
-          catalogAllowed?: boolean;
           subscription?: {
             subscribedAll: boolean;
+            hasPendingRequest?: boolean;
             missing: MissingMandatoryChannel[];
             hasConfigErrors?: boolean;
           };
         };
         if (!resp.ok || !data.ok || !data.user) {
-          setMiniAppError(data.error || 'Could not verify Telegram Mini App session.');
-          setMiniAppAllowed(false);
+          setMiniAppSessionError(data.error || 'Could not verify Telegram Mini App session.');
           return;
         }
         setMiniAppUser(data.user);
         setLang(data.user.language);
-        const allowed = Boolean(data.catalogAllowed && data.subscription?.subscribedAll);
-        setMiniAppAllowed(allowed);
         setMiniAppMissingChannels(data.subscription?.missing || []);
+        setMiniAppHasPendingRequest(Boolean(data.subscription?.hasPendingRequest));
         setMiniAppConfigErrors(Boolean(data.subscription?.hasConfigErrors));
       })
       .catch(() => {
-        setMiniAppError('Network error verifying Telegram subscription. Please retry.');
-        setMiniAppAllowed(false);
+        setMiniAppSessionError('Tarmoq xatoligi. Iltimos, Mini App’ni qayta oching.');
       })
       .finally(() => {
         setMiniAppChecking(false);
       });
   }, []);
+
+  const handleMiniAppWatch = useCallback(
+    async (movie: Movie) => {
+      const initData = getTelegramInitData();
+      if (!initData) {
+        notify(t.common.error, true);
+        return;
+      }
+      setCheckingWatchMovieId(movie.id);
+      setMiniAppError(null);
+      try {
+        const resp = await fetch('/api/miniapp/watch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData, movieId: movie.id }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          url?: string;
+          error?: string;
+          hasPendingRequest?: boolean;
+          missing?: MissingMandatoryChannel[];
+          hasConfigErrors?: boolean;
+        };
+        if (resp.status === 403) {
+          hapticNotify('warning');
+          setPendingWatchMovie(movie);
+          setMiniAppMissingChannels(data.missing || []);
+          setMiniAppHasPendingRequest(Boolean(data.hasPendingRequest));
+          setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
+          setMiniAppError(data.error || null);
+          setMiniAppAllowed(false);
+          return;
+        }
+        if (!resp.ok || !data.ok || !data.url) {
+          hapticNotify('error');
+          notify(
+            data.error ||
+              (lang === 'uz'
+                ? 'Ushbu film uchun toʻgʻri Telegram havolasi kiritilmagan.'
+                : 'Для этого фильма не указана корректная ссылка в Telegram.'),
+            true
+          );
+          return;
+        }
+        hapticNotify('success');
+        setPendingWatchMovie(null);
+        setMiniAppAllowed(true);
+        setMiniAppMissingChannels([]);
+        setMiniAppHasPendingRequest(false);
+        openTelegramLinkSafe(data.url);
+      } catch {
+        hapticNotify('error');
+        notify(
+          lang === 'uz'
+            ? 'Tarmoq xatoligi. Qayta urinib koʻring.'
+            : 'Ошибка сети. Попробуйте ещё раз.',
+          true
+        );
+      } finally {
+        setCheckingWatchMovieId(null);
+      }
+    },
+    [lang, notify, t.common.error]
+  );
 
   const handleVerifyMiniAppSub = useCallback(async () => {
     const initData = getTelegramInitData();
@@ -247,6 +315,52 @@ function PlayxApp() {
     setVerifyingSub(true);
     setMiniAppError(null);
     try {
+      // If user clicked Watch on a specific movie, re-check directly against /api/miniapp/watch so approved users open the movie immediately!
+      if (pendingWatchMovie) {
+        const resp = await fetch('/api/miniapp/watch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData, movieId: pendingWatchMovie.id }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          url?: string;
+          error?: string;
+          hasPendingRequest?: boolean;
+          missing?: MissingMandatoryChannel[];
+          hasConfigErrors?: boolean;
+        };
+        if (resp.status === 403) {
+          const isPending = Boolean(data.hasPendingRequest);
+          hapticNotify('warning');
+          setMiniAppMissingChannels(data.missing || []);
+          setMiniAppHasPendingRequest(isPending);
+          setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
+          setMiniAppError(
+            isPending
+              ? '⏳ Arizangiz ko‘rib chiqilmoqda. Kanal administratori tasdiqlashini kuting.'
+              : data.error ||
+                  (lang === 'uz'
+                    ? 'Hali barcha majburiy kanallarga obuna bo‘lmagansiz.'
+                    : 'Вы ещё не подписаны на все обязательные каналы.')
+          );
+          return;
+        }
+        if (resp.ok && data.ok && data.url) {
+          hapticNotify('success');
+          setMiniAppAllowed(true);
+          setMiniAppMissingChannels([]);
+          setMiniAppHasPendingRequest(false);
+          setPendingWatchMovie(null);
+          notify(lang === 'uz' ? 'Obuna tasdiqlandi! Film ochilmoqda...' : 'Подписка подтверждена!');
+          openTelegramLinkSafe(data.url);
+          return;
+        }
+        hapticNotify('error');
+        setMiniAppError(data.error || t.common.error);
+        return;
+      }
+
       const resp = await fetch('/api/miniapp/verify-subscription', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -256,7 +370,7 @@ function PlayxApp() {
         ok?: boolean;
         error?: string;
         subscribedAll?: boolean;
-        catalogAllowed?: boolean;
+        hasPendingRequest?: boolean;
         missing?: MissingMandatoryChannel[];
         hasConfigErrors?: boolean;
       };
@@ -266,16 +380,19 @@ function PlayxApp() {
         return;
       }
       setMiniAppMissingChannels(data.missing || []);
+      setMiniAppHasPendingRequest(Boolean(data.hasPendingRequest));
       setMiniAppConfigErrors(Boolean(data.hasConfigErrors));
-      if (data.subscribedAll && data.catalogAllowed) {
+      if (data.subscribedAll) {
         hapticNotify('success');
         setMiniAppAllowed(true);
         notify(lang === 'uz' ? 'Obuna tasdiqlandi!' : 'Подписка подтверждена!');
       } else {
         hapticNotify('warning');
         setMiniAppError(
-          lang === 'uz'
-            ? "Hali barcha kanallarga a'zo bo'lmagansiz."
+          data.hasPendingRequest
+            ? '⏳ Arizangiz ko‘rib chiqilmoqda. Kanal administratori tasdiqlashini kuting.'
+            : lang === 'uz'
+            ? 'Hali barcha majburiy kanallarga obuna bo‘lmagansiz.'
             : 'Вы ещё не подписаны на все обязательные каналы.'
         );
       }
@@ -289,7 +406,7 @@ function PlayxApp() {
     } finally {
       setVerifyingSub(false);
     }
-  }, [lang, notify]);
+  }, [lang, notify, pendingWatchMovie, t.common.error]);
 
   // Capture referral parameter in URL safely
   useEffect(() => {
@@ -398,10 +515,10 @@ function PlayxApp() {
   }, [adminMode, isAdmin, loadPublicCatalog]);
 
   useEffect(() => {
-    if (inMiniApp && miniAppAllowed && !miniAppChecking) {
+    if (inMiniApp && !miniAppChecking && !miniAppSessionError && miniAppUser) {
       void loadProtectedMiniAppCatalog();
     }
-  }, [inMiniApp, miniAppAllowed, miniAppChecking, loadProtectedMiniAppCatalog]);
+  }, [inMiniApp, miniAppChecking, miniAppSessionError, miniAppUser, loadProtectedMiniAppCatalog]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -873,14 +990,30 @@ function PlayxApp() {
     { id: 'horror', uz: "Qo'rqinchli", ru: 'Ужасы', img: CINEMA_ARTWORKS.horror },
   ];
 
-  // Enforce mandatory channel subscription lock screen inside Telegram Mini App
+  // Inside Telegram Mini App: clean focused movie catalog + mandatory subscription verification on Watch
   if (inMiniApp && miniAppChecking) {
     return (
       <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6">
         <FilmplayxLogo size="lg" />
         <p className="mt-3 text-sm text-[#9A9AA6]">
-          {lang === 'uz' ? 'Obuna holati tekshirilmoqda...' : 'Проверка подписки...'}
+          {lang === 'uz' ? 'Yuklanmoqda...' : 'Загрузка...'}
         </p>
+      </div>
+    );
+  }
+
+  if (inMiniApp && miniAppSessionError) {
+    return (
+      <div className="min-h-screen bg-[#08080A] text-[#F5F5F7] flex flex-col items-center justify-center p-6 text-center">
+        <FilmplayxLogo size="md" />
+        <p className="mt-4 max-w-sm text-sm text-[#FCA5A5]">{miniAppSessionError}</p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="mt-6 min-h-[44px] px-6 py-2.5 bg-[#C81E2B] hover:bg-[#A81622] text-white text-sm font-semibold rounded-xl cursor-pointer"
+        >
+          {lang === 'uz' ? 'Qayta urinish' : 'Повторить'}
+        </button>
       </div>
     );
   }
@@ -890,13 +1023,53 @@ function PlayxApp() {
       <SubscriptionGate
         lang={lang}
         userName={miniAppUser?.firstName}
+        movieTitle={
+          pendingWatchMovie
+            ? lang === 'uz'
+              ? pendingWatchMovie.titleUz
+              : pendingWatchMovie.titleRu
+            : undefined
+        }
         missingChannels={miniAppMissingChannels}
         verifying={verifyingSub}
         errorMessage={miniAppError}
+        hasPendingRequest={miniAppHasPendingRequest}
         hasConfigErrors={miniAppConfigErrors}
-        onChangeLang={handleChangeLang}
+        onBack={() => {
+          setMiniAppAllowed(true);
+          setPendingWatchMovie(null);
+          setMiniAppError(null);
+        }}
         onVerify={() => void handleVerifyMiniAppSub()}
       />
+    );
+  }
+
+  if (inMiniApp) {
+    return (
+      <>
+        <MiniAppCatalog
+          lang={lang}
+          movies={movies}
+          categories={categories}
+          loading={loadingCatalog}
+          checkingWatchMovieId={checkingWatchMovieId}
+          onChangeLang={handleChangeLang}
+          onWatchMovie={(movie) => void handleMiniAppWatch(movie)}
+        />
+        {toast ? (
+          <div
+            role="status"
+            className={`fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 rounded-xl px-4 py-3 text-sm font-medium border shadow-2xl ${
+              toast.isError
+                ? 'bg-[#2A1014] border-[#C81E2B]/60 text-[#FECACA]'
+                : 'bg-[#18181F] border-[#32323E] text-[#F5F5F7]'
+            }`}
+          >
+            {toast.msg}
+          </div>
+        ) : null}
+      </>
     );
   }
 

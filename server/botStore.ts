@@ -40,9 +40,18 @@ export interface BotUserRecord {
   updatedAt: string;
 }
 
+export interface PendingJoinRequestRecord {
+  channelId: string;
+  channelUsername?: string;
+  userId: number;
+  inviteLink?: string;
+  requestedAt: string;
+}
+
 interface PersistedState {
   users: Record<string, BotUserRecord>;
   processedUpdateIds: number[];
+  pendingJoinRequests?: Record<string, PendingJoinRequestRecord>;
 }
 
 const MAX_PROCESSED_IDS = 2000;
@@ -79,6 +88,10 @@ export class BotStore {
           processedUpdateIds: Array.isArray(parsed.processedUpdateIds)
             ? parsed.processedUpdateIds.slice(-MAX_PROCESSED_IDS)
             : [],
+          pendingJoinRequests:
+            parsed.pendingJoinRequests && typeof parsed.pendingJoinRequests === 'object'
+              ? parsed.pendingJoinRequests
+              : {},
         };
         for (const id of this.state.processedUpdateIds) {
           if (typeof id === 'number') this.processedSet.add(id);
@@ -86,7 +99,7 @@ export class BotStore {
       }
     } catch (err) {
       console.error('[PLAYX-BOT] Failed to read disk state; starting with clean memory state:', (err as Error).message);
-      this.state = { users: {}, processedUpdateIds: [] };
+      this.state = { users: {}, processedUpdateIds: [], pendingJoinRequests: {} };
     }
   }
 
@@ -360,6 +373,140 @@ export class BotStore {
     return Object.values(this.state.users)
       .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
       .slice(0, limit);
+  }
+
+  private joinRequestKey(channelId: string, userId: number): string {
+    return `${channelId.trim().toLowerCase()}:${userId}`;
+  }
+
+  private joinRequestDocId(channelId: string, userId: number): string {
+    const safeChannel = channelId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+    return `${safeChannel}_${userId}`.slice(0, 128);
+  }
+
+  public async recordJoinRequest(input: {
+    channelId: string;
+    channelUsername?: string;
+    userId: number;
+    inviteLink?: string;
+  }): Promise<void> {
+    if (!this.state.pendingJoinRequests) {
+      this.state.pendingJoinRequests = {};
+    }
+    const cleanChannelId = input.channelId.trim();
+    const cleanUsername = (input.channelUsername || '').trim().replace(/^@/, '').toLowerCase();
+    const record: PendingJoinRequestRecord = {
+      channelId: cleanChannelId,
+      ...(cleanUsername ? { channelUsername: cleanUsername } : {}),
+      userId: input.userId,
+      ...(input.inviteLink ? { inviteLink: input.inviteLink.slice(0, 300) } : {}),
+      requestedAt: new Date().toISOString(),
+    };
+    this.state.pendingJoinRequests[this.joinRequestKey(cleanChannelId, input.userId)] = record;
+    await this.persistDisk();
+
+    if (this.firestore) {
+      try {
+        await this.firestore
+          .collection('telegram_join_requests')
+          .doc(this.joinRequestDocId(cleanChannelId, input.userId))
+          .set(record, { merge: true });
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore recordJoinRequest error:', (err as Error).message);
+      }
+    }
+  }
+
+  public async clearJoinRequest(channelId: string, userId: number, channelUsername?: string): Promise<void> {
+    if (!this.state.pendingJoinRequests) return;
+    let changed = false;
+    const primaryKey = this.joinRequestKey(channelId, userId);
+    if (this.state.pendingJoinRequests[primaryKey]) {
+      delete this.state.pendingJoinRequests[primaryKey];
+      changed = true;
+    }
+    const cleanUser = (channelUsername || '').trim().replace(/^@/, '').toLowerCase();
+    if (cleanUser) {
+      for (const [k, rec] of Object.entries(this.state.pendingJoinRequests)) {
+        if (rec.userId === userId && rec.channelUsername === cleanUser) {
+          delete this.state.pendingJoinRequests[k];
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      await this.persistDisk();
+    }
+    if (this.firestore) {
+      try {
+        await this.firestore
+          .collection('telegram_join_requests')
+          .doc(this.joinRequestDocId(channelId, userId))
+          .delete();
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore clearJoinRequest error:', (err as Error).message);
+      }
+    }
+  }
+
+  public async hasPendingJoinRequest(
+    channelId: string,
+    userId: number,
+    channelUsername?: string
+  ): Promise<boolean> {
+    const cleanChannelId = channelId.trim().toLowerCase();
+    const cleanUser = (channelUsername || '').trim().replace(/^@/, '').toLowerCase();
+    const map = this.state.pendingJoinRequests || {};
+
+    if (map[this.joinRequestKey(cleanChannelId, userId)]) {
+      return true;
+    }
+    for (const rec of Object.values(map)) {
+      if (rec.userId !== userId) continue;
+      if (rec.channelId.trim().toLowerCase() === cleanChannelId) return true;
+      if (cleanUser && rec.channelUsername === cleanUser) return true;
+      if (cleanChannelId.startsWith('@') && rec.channelUsername === cleanChannelId.slice(1)) return true;
+    }
+
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore
+          .collection('telegram_join_requests')
+          .doc(this.joinRequestDocId(channelId, userId))
+          .get();
+        if (snap.exists) {
+          const data = snap.data() as PendingJoinRequestRecord;
+          if (!this.state.pendingJoinRequests) this.state.pendingJoinRequests = {};
+          this.state.pendingJoinRequests[this.joinRequestKey(channelId, userId)] = data;
+          return true;
+        }
+        if (cleanUser || cleanChannelId.startsWith('@')) {
+          const targetUser = cleanUser || cleanChannelId.slice(1);
+          const qSnap = await this.firestore
+            .collection('telegram_join_requests')
+            .where('userId', '==', userId)
+            .where('channelUsername', '==', targetUser)
+            .limit(1)
+            .get();
+          if (!qSnap.empty) return true;
+        }
+      } catch (err) {
+        console.error('[PLAYX-BOT] Firestore hasPendingJoinRequest error:', (err as Error).message);
+      }
+    }
+    return false;
+  }
+
+  public async getPendingJoinRequestCount(): Promise<number> {
+    if (this.firestore) {
+      try {
+        const snap = await this.firestore.collection('telegram_join_requests').count().get();
+        return snap.data().count;
+      } catch {
+        // fallback to disk
+      }
+    }
+    return Object.keys(this.state.pendingJoinRequests || {}).length;
   }
 
   public async getSubscriptionStats(): Promise<{

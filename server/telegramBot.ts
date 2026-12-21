@@ -24,12 +24,20 @@ export interface PublicCategory {
   sortOrder: number;
 }
 
+export type MandatoryChannelType = 'public' | 'private' | 'join_request';
+
 export interface PublicMandatoryChannel {
   id: string;
   title: string;
   channelId: string;
+  username?: string;
   inviteUrl: string;
+  channelType?: MandatoryChannelType;
   isEnabled: boolean;
+}
+
+export interface MissingMandatoryChannelResult extends PublicMandatoryChannel {
+  status: 'not_subscribed' | 'pending_approval' | 'config_error';
 }
 
 export interface InlineButton {
@@ -65,6 +73,25 @@ export interface TelegramUpdate {
     };
     message?: { chat: { id: number }; message_id?: number };
     data?: string;
+  };
+  chat_join_request?: {
+    chat: { id: number; title?: string; username?: string; type?: string };
+    from: {
+      id: number;
+      first_name?: string;
+      last_name?: string;
+      username?: string;
+      language_code?: string;
+    };
+    date: number;
+    invite_link?: { invite_link?: string };
+  };
+  chat_member?: {
+    chat: { id: number; title?: string; username?: string; type?: string };
+    new_chat_member: {
+      user: { id: number; username?: string };
+      status: string;
+    };
   };
 }
 
@@ -212,17 +239,25 @@ export async function checkUserSubscriptions(
   telegramUserId: number
 ): Promise<{
   subscribedAll: boolean;
-  missing: PublicMandatoryChannel[];
+  missing: MissingMandatoryChannelResult[];
   checked: number;
+  hasPendingRequest: boolean;
   configErrors: Array<{ channelId: string; error: string }>;
 }> {
   const channels = await deps.loadMandatoryChannels();
   if (channels.length === 0) {
-    return { subscribedAll: true, missing: [], checked: 0, configErrors: [] };
+    return {
+      subscribedAll: true,
+      missing: [],
+      checked: 0,
+      hasPendingRequest: false,
+      configErrors: [],
+    };
   }
 
-  const missing: PublicMandatoryChannel[] = [];
+  const missing: MissingMandatoryChannelResult[] = [];
   const configErrors: Array<{ channelId: string; error: string }> = [];
+  let hasPendingRequest = false;
 
   for (const ch of channels) {
     const resp = await deps.telegramCall<{ status?: string }>('getChatMember', {
@@ -236,28 +271,59 @@ export async function checkUserSubscriptions(
         channelId: ch.channelId,
         error: desc,
       });
-      // Distinguish misconfigured channel vs actual non-member so logs explain why
-      if (
+      const isConfigErr =
         /chat not found|bot is not a member|member list is inaccessible|need administrator|forbidden/i.test(
           desc
-        )
-      ) {
+        );
+      if (isConfigErr) {
         configErrors.push({ channelId: ch.channelId, error: desc });
       }
-      missing.push(ch);
+      const isPending =
+        typeof deps.store.hasPendingJoinRequest === 'function'
+          ? await deps.store.hasPendingJoinRequest(ch.channelId, telegramUserId, ch.username)
+          : false;
+      if (isPending) {
+        hasPendingRequest = true;
+      }
+      missing.push({
+        ...ch,
+        status: isPending ? 'pending_approval' : isConfigErr ? 'config_error' : 'not_subscribed',
+      });
       continue;
     }
 
     const status = resp.result?.status;
     const isMember = status === 'member' || status === 'administrator' || status === 'creator';
-    if (!isMember) {
-      missing.push(ch);
+    if (isMember) {
+      if (typeof deps.store.clearJoinRequest === 'function') {
+        await deps.store.clearJoinRequest(ch.channelId, telegramUserId, ch.username).catch(() => {});
+      }
+      continue;
     }
+
+    // Never treat a pending join request as approved membership!
+    const isPending =
+      typeof deps.store.hasPendingJoinRequest === 'function'
+        ? await deps.store.hasPendingJoinRequest(ch.channelId, telegramUserId, ch.username)
+        : false;
+    if (isPending) {
+      hasPendingRequest = true;
+    }
+    missing.push({
+      ...ch,
+      status: isPending ? 'pending_approval' : 'not_subscribed',
+    });
   }
 
   const subscribedAll = missing.length === 0;
   await deps.store.setSubscriptionStatus(telegramUserId, subscribedAll);
-  return { subscribedAll, missing, checked: channels.length, configErrors };
+  return {
+    subscribedAll,
+    missing,
+    checked: channels.length,
+    hasPendingRequest,
+    configErrors,
+  };
 }
 
 function buildSubscriptionPrompt(
@@ -783,7 +849,54 @@ export async function handleTelegramUpdate(
   }
 
   try {
-    // 2. Callback query: acknowledge and reply only with the FILMPLAYX welcome launcher
+    // 2. Track Telegram join requests (DO NOT auto-approve or grant movie access!)
+    if (update.chat_join_request) {
+      const jr = update.chat_join_request;
+      if (typeof deps.store.recordJoinRequest === 'function') {
+        await deps.store.recordJoinRequest({
+          channelId: String(jr.chat.id),
+          channelUsername: jr.chat.username,
+          userId: jr.from.id,
+          inviteLink: jr.invite_link?.invite_link,
+        });
+      }
+      deps.log('info', 'chat_join_request_recorded', {
+        channelId: String(jr.chat.id),
+        userId: jr.from.id,
+      });
+      return { status: 'join_request_recorded' };
+    }
+
+    // 3. Clear pending join request once Telegram updates membership status
+    if (update.chat_member) {
+      const cm = update.chat_member;
+      const memberStatus = cm.new_chat_member?.status;
+      const memberUserId = cm.new_chat_member?.user?.id;
+      if (
+        memberUserId &&
+        (memberStatus === 'member' ||
+          memberStatus === 'administrator' ||
+          memberStatus === 'creator' ||
+          memberStatus === 'left' ||
+          memberStatus === 'kicked')
+      ) {
+        if (typeof deps.store.clearJoinRequest === 'function') {
+          await deps.store.clearJoinRequest(
+            String(cm.chat.id),
+            memberUserId,
+            cm.chat.username
+          );
+        }
+        deps.log('info', 'chat_member_updated', {
+          channelId: String(cm.chat.id),
+          userId: memberUserId,
+          status: memberStatus,
+        });
+      }
+      return { status: 'chat_member_processed' };
+    }
+
+    // 4. Callback query: acknowledge and reply only with the FILMPLAYX welcome launcher
     if (update.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat.id;

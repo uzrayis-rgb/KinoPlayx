@@ -116,12 +116,13 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'code', 'titleUz', 'titleRu', 'titleLowerUz', 'titleLowerRu',
         'descriptionUz', 'descriptionRu', 'releaseYear', 'categoryIds',
-        'durationMinutes', 'language', 'posterUrl', 'telegramChannelId',
+        'durationMinutes', 'language', 'quality', 'posterUrl', 'telegramChannelId',
         'telegramMessageId', 'telegramPostUrl', 'isFeatured', 'isPremiumOnly',
         'viewsCount', 'telegramOpensCount', 'searchHitsCount', 'ratingSum',
         'ratingCount', 'averageRating', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
+      isOptionalString(data, 'quality', 40) &&
       data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
       data.code.matches('^[A-Z0-9\\-]+$') &&
       data.titleUz is string && data.titleUz.size() >= 1 && data.titleUz.size() <= 180 &&
@@ -175,11 +176,12 @@ service cloud.firestore {
 
     function isValidMandatoryChannel(data) {
       return data.keys().hasAll(['id', 'title', 'channelId', 'inviteUrl', 'isEnabled', 'sortOrder', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'title', 'channelId', 'username', 'inviteUrl', 'isEnabled', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'title', 'channelId', 'username', 'inviteUrl', 'channelType', 'isEnabled', 'sortOrder', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.channelId is string && data.channelId.size() >= 2 && data.channelId.size() <= 128 &&
         isOptionalString(data, 'username', 100) &&
+        (!('channelType' in data) || data.channelType in ['public', 'private', 'join_request']) &&
         isTelegramUrl(data.inviteUrl) &&
         data.isEnabled is bool &&
         data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&

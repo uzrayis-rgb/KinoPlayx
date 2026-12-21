@@ -44,6 +44,12 @@ const TELEGRAM_WEBHOOK_SECRET = !RAW_TELEGRAM_WEBHOOK_SECRET
     : RAW_TELEGRAM_WEBHOOK_SECRET;
 const TELEGRAM_MODE = (process.env.TELEGRAM_MODE || 'auto').trim().toLowerCase();
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'uzrayis@gmail.com').trim();
+const ADMIN_TELEGRAM_IDS = new Set(
+  (process.env.ADMIN_TELEGRAM_IDS || '5729685293')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s))
+);
 const APP_URL = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/$/, '');
 
 // Structured secret-safe logger for Render Logs
@@ -229,11 +235,35 @@ async function verifyAdminRequest(req: AuthedRequest, res: Response, next: NextF
   }
 }
 
+function combineAbortSignals(
+  timeoutMs: number,
+  external?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('The operation was aborted due to timeout')), timeoutMs);
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) {
+      controller.abort(external.reason);
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (external) external.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 // Secret-safe Telegram Bot API client with timeout & logging
 async function telegramCall<T = unknown>(
   method: string,
   body?: Record<string, unknown>,
-  timeoutMs?: number
+  timeoutMs?: number,
+  options?: { signal?: AbortSignal; quietErrorCodes?: number[] }
 ): Promise<TelegramCallResult<T>> {
   if (!TELEGRAM_BOT_TOKEN) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN is not configured on the server.' };
@@ -244,26 +274,35 @@ async function telegramCall<T = unknown>(
       : 0;
   const effectiveTimeoutMs = timeoutMs ?? (pollSeconds > 0 ? (pollSeconds + 15) * 1000 : 15_000);
   const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`;
+  const { signal, cleanup } = combineAbortSignals(effectiveTimeoutMs, options?.signal);
   try {
     const resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
-      signal: AbortSignal.timeout(effectiveTimeoutMs),
+      signal,
     });
     const data = (await resp.json()) as TelegramCallResult<T>;
     if (!data.ok) {
-      logBot('warn', 'telegram_api_error', {
-        method,
-        errorCode: data.error_code ?? resp.status,
-        description: data.description || 'Unknown Telegram API error',
-      });
+      const code = data.error_code ?? resp.status;
+      if (!options?.quietErrorCodes?.includes(code)) {
+        logBot('warn', 'telegram_api_error', {
+          method,
+          errorCode: code,
+          description: data.description || 'Unknown Telegram API error',
+        });
+      }
     }
     return data;
   } catch (err) {
+    if (options?.signal?.aborted) {
+      return { ok: false, description: 'Request aborted.' };
+    }
     const msg = (err as Error).message || 'Network failure';
     logBot('error', 'telegram_network_error', { method, error: msg });
     return { ok: false, description: 'Network error reaching Telegram Bot API.' };
+  } finally {
+    cleanup();
   }
 }
 
@@ -492,6 +531,7 @@ async function loadMiniAppMovies() {
         categoryIds: readRestStringArray(f, 'categoryIds'),
         durationMinutes: readRestNumber(f, 'durationMinutes'),
         language: readRestString(f, 'language'),
+        quality: readRestString(f, 'quality'),
         posterUrl: readRestString(f, 'posterUrl'),
         telegramChannelId: readRestString(f, 'telegramChannelId'),
         telegramMessageId: readRestNumber(f, 'telegramMessageId'),
@@ -531,19 +571,56 @@ async function loadPublicCategories(): Promise<PublicCategory[]> {
 async function loadMandatoryChannels(): Promise<PublicMandatoryChannel[]> {
   const docs = await fetchPublicCollection('mandatory_channels', 50);
   return docs
-    .map(({ id: docId, fields: f }) => ({
-      id: readRestString(f, 'id') || docId,
-      title: readRestString(f, 'title'),
-      channelId: readRestString(f, 'channelId'),
-      inviteUrl: readRestString(f, 'inviteUrl'),
-      isEnabled: readRestBool(f, 'isEnabled'),
-    }))
+    .map(({ id: docId, fields: f }) => {
+      const rawType = readRestString(f, 'channelType');
+      const channelType: PublicMandatoryChannel['channelType'] =
+        rawType === 'private' || rawType === 'join_request' || rawType === 'public'
+          ? rawType
+          : undefined;
+      return {
+        id: readRestString(f, 'id') || docId,
+        title: readRestString(f, 'title'),
+        channelId: readRestString(f, 'channelId'),
+        username: readRestString(f, 'username') || undefined,
+        inviteUrl: readRestString(f, 'inviteUrl'),
+        channelType,
+        isEnabled: readRestBool(f, 'isEnabled'),
+      };
+    })
     .filter((c) => c.id && c.isEnabled && c.channelId);
 }
 
 let activeBotUsername = TELEGRAM_BOT_USERNAME;
 let activeMode: 'webhook' | 'polling' | 'unconfigured' = 'unconfigured';
 let pollingStopFlag = false;
+let pollingRunning = false;
+let activePollingAbort: AbortController | null = null;
+let pollingConflictCount = 0;
+
+function stopPollingLoop(): void {
+  pollingStopFlag = true;
+  if (activePollingAbort) {
+    activePollingAbort.abort();
+    activePollingAbort = null;
+  }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!ms || ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 const botDeps: BotDependencies = {
   store: botStore,
@@ -582,34 +659,95 @@ async function configureBotCommands(): Promise<void> {
 }
 
 async function runPollingLoop(): Promise<void> {
+  if (pollingRunning) {
+    logBot('info', 'polling_already_running_skipped');
+    return;
+  }
+  pollingStopFlag = false;
+  pollingRunning = true;
+  pollingConflictCount = 0;
+  const controller = new AbortController();
+  activePollingAbort = controller;
+
   let offset = 0;
   let backoffMs = 1500;
   logBot('info', 'polling_started');
 
-  while (!pollingStopFlag) {
-    try {
-      const resp = await telegramCall<TelegramUpdate[]>('getUpdates', {
-        offset,
-        timeout: 25,
-        allowed_updates: ['message', 'callback_query'],
-      });
-      if (!resp.ok || !Array.isArray(resp.result)) {
-        await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(15_000, backoffMs * 2);
-        continue;
-      }
-      backoffMs = 1500;
-      for (const upd of resp.result) {
-        if (typeof upd.update_id === 'number') {
-          offset = Math.max(offset, upd.update_id + 1);
+  try {
+    while (!pollingStopFlag && !controller.signal.aborted) {
+      try {
+        const resp = await telegramCall<TelegramUpdate[]>(
+          'getUpdates',
+          {
+            offset,
+            timeout: 25,
+            allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member'],
+          },
+          undefined,
+          { signal: controller.signal, quietErrorCodes: [409] }
+        );
+
+        if (pollingStopFlag || controller.signal.aborted) {
+          break;
         }
-        await handleTelegramUpdate(botDeps, upd);
+
+        if (!resp.ok || !Array.isArray(resp.result)) {
+          if (resp.error_code === 409) {
+            const desc = resp.description || 'Conflict';
+            if (/webhook is active/i.test(desc)) {
+              activeMode = 'webhook';
+              logBot('warn', 'polling_stopped_webhook_active', { description: desc });
+              break;
+            }
+            pollingConflictCount += 1;
+            const conflictBackoffMs =
+              Math.min(60_000, 5_000 * Math.pow(2, Math.min(4, pollingConflictCount - 1))) +
+              Math.floor(Math.random() * 1000);
+            if (pollingConflictCount === 1) {
+              logBot('info', 'polling_conflict_retrying', {
+                retryInMs: conflictBackoffMs,
+                description: desc,
+              });
+            } else if (pollingConflictCount === 3) {
+              logBot('warn', 'polling_conflict_other_instance', {
+                conflictCount: pollingConflictCount,
+                retryInMs: conflictBackoffMs,
+                message:
+                  'Another bot instance is actively polling this token. Stop duplicate instances or use TELEGRAM_MODE=webhook.',
+              });
+            }
+            await sleepAbortable(conflictBackoffMs, controller.signal);
+            continue;
+          }
+          await sleepAbortable(backoffMs, controller.signal);
+          backoffMs = Math.min(15_000, backoffMs * 2);
+          continue;
+        }
+
+        if (pollingConflictCount > 0) {
+          logBot('info', 'polling_conflict_recovered', { previousConflicts: pollingConflictCount });
+          pollingConflictCount = 0;
+        }
+        backoffMs = 1500;
+        for (const upd of resp.result) {
+          if (typeof upd.update_id === 'number') {
+            offset = Math.max(offset, upd.update_id + 1);
+          }
+          await handleTelegramUpdate(botDeps, upd);
+        }
+      } catch (err) {
+        if (pollingStopFlag || controller.signal.aborted) break;
+        logBot('error', 'polling_loop_error', { error: (err as Error).message });
+        await sleepAbortable(backoffMs, controller.signal);
+        backoffMs = Math.min(15_000, backoffMs * 2);
       }
-    } catch (err) {
-      logBot('error', 'polling_loop_error', { error: (err as Error).message });
-      await new Promise((r) => setTimeout(r, backoffMs));
-      backoffMs = Math.min(15_000, backoffMs * 2);
     }
+  } finally {
+    pollingRunning = false;
+    if (activePollingAbort === controller) {
+      activePollingAbort = null;
+    }
+    logBot('info', 'polling_stopped');
   }
 }
 
@@ -640,6 +778,7 @@ async function initTelegramBotOnStartup(): Promise<void> {
   const shouldPoll = TELEGRAM_MODE === 'polling';
 
   if (shouldPoll) {
+    stopPollingLoop();
     activeMode = 'polling';
     await telegramCall('deleteWebhook', { drop_pending_updates: false });
     void runPollingLoop();
@@ -647,6 +786,7 @@ async function initTelegramBotOnStartup(): Promise<void> {
   }
 
   if (targetWebhookUrl) {
+    stopPollingLoop();
     activeMode = 'webhook';
     if (TELEGRAM_WEBHOOK_SECRET_NORMALIZED) {
       logBot('warn', 'webhook_secret_normalized', {
@@ -658,7 +798,7 @@ async function initTelegramBotOnStartup(): Promise<void> {
     if (!info.ok || info.result?.url !== targetWebhookUrl) {
       const payload: Record<string, unknown> = {
         url: targetWebhookUrl,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member'],
       };
       if (TELEGRAM_WEBHOOK_SECRET) {
         payload.secret_token = TELEGRAM_WEBHOOK_SECRET;
@@ -816,7 +956,7 @@ app.post('/api/telegram/webhook/setup', rateLimit(10), verifyAdminRequest, async
   }
   const payload: Record<string, unknown> = {
     url: parsed.data.webhookUrl,
-    allowed_updates: ['message', 'callback_query'],
+    allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member'],
   };
   if (TELEGRAM_WEBHOOK_SECRET) {
     payload.secret_token = TELEGRAM_WEBHOOK_SECRET;
@@ -826,6 +966,7 @@ app.post('/api/telegram/webhook/setup', rateLimit(10), verifyAdminRequest, async
     res.status(400).json({ error: result.description || 'Telegram rejected setWebhook request.' });
     return;
   }
+  stopPollingLoop();
   activeMode = 'webhook';
   logBot('info', 'webhook_manual_setup_ok', { webhookUrl: parsed.data.webhookUrl });
   res.json({ ok: true, result });
@@ -884,14 +1025,16 @@ app.post('/api/telegram/verify-channel', rateLimit(25), verifyAdminRequest, asyn
 // Admin: mandatory subscription & Telegram user statistics
 app.get('/api/telegram/channel-stats', rateLimit(30), verifyAdminRequest, async (_req: AuthedRequest, res: Response) => {
   try {
-    const [stats, channels] = await Promise.all([
+    const [stats, channels, pendingJoinRequests] = await Promise.all([
       botStore.getSubscriptionStats(),
       loadMandatoryChannels(),
+      botStore.getPendingJoinRequestCount(),
     ]);
     res.json({
       ok: true,
       ...stats,
       enabledChannelsCount: channels.length,
+      pendingJoinRequests,
     });
   } catch (err) {
     logBot('error', 'channel_stats_failed', { error: (err as Error).message });
@@ -1007,19 +1150,25 @@ app.post('/api/miniapp/session', rateLimit(60), async (req: Request, res: Respon
     res.json({
       ok: true,
       isNew,
-      user: formatPublicMiniAppUser(refreshed),
+      user: {
+        ...formatPublicMiniAppUser(refreshed),
+        isAdmin: ADMIN_TELEGRAM_IDS.has(String(verified.user.id)),
+      },
       subscription: {
         subscribedAll: sub.subscribedAll,
+        hasPendingRequest: sub.hasPendingRequest,
         missing: sub.missing.map((ch) => ({
           id: ch.id,
           title: ch.title,
           channelId: ch.channelId,
           inviteUrl: ch.inviteUrl,
+          channelType: ch.channelType || 'public',
+          status: ch.status,
         })),
         checked: sub.checked,
         hasConfigErrors: sub.configErrors.length > 0,
       },
-      catalogAllowed: sub.subscribedAll,
+      catalogAllowed: true,
     });
   } catch (err) {
     logBot('error', 'miniapp_session_error', { error: (err as Error).message });
@@ -1044,15 +1193,18 @@ app.post('/api/miniapp/verify-subscription', rateLimit(40), async (req: Request,
     res.json({
       ok: true,
       subscribedAll: sub.subscribedAll,
+      hasPendingRequest: sub.hasPendingRequest,
       missing: sub.missing.map((ch) => ({
         id: ch.id,
         title: ch.title,
         channelId: ch.channelId,
         inviteUrl: ch.inviteUrl,
+        channelType: ch.channelType || 'public',
+        status: ch.status,
       })),
       checked: sub.checked,
       hasConfigErrors: sub.configErrors.length > 0,
-      catalogAllowed: sub.subscribedAll,
+      catalogAllowed: true,
     });
   } catch (err) {
     logBot('error', 'miniapp_sub_check_error', { error: (err as Error).message });
@@ -1164,7 +1316,7 @@ app.post('/api/miniapp/search-history', rateLimit(60), async (req: Request, res:
   res.json({ ok: true });
 });
 
-// 7. Protected Mini App catalog loader (verifies initData + live mandatory channel subscription)
+// 7. Mini App catalog loader (verifies initData; strips direct Telegram post URLs so users cannot bypass the /watch subscription gate)
 app.post('/api/miniapp/movies', rateLimit(60), async (req: Request, res: Response) => {
   const parsed = miniAppInitSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1177,22 +1329,13 @@ app.post('/api/miniapp/movies', rateLimit(60), async (req: Request, res: Respons
     return;
   }
   try {
-    const sub = await checkUserSubscriptions(botDeps, verified.user.id);
-    if (!sub.subscribedAll) {
-      res.status(403).json({
-        ok: false,
-        error: 'Mandatory channel subscription required.',
-        missing: sub.missing.map((ch) => ({
-          id: ch.id,
-          title: ch.title,
-          channelId: ch.channelId,
-          inviteUrl: ch.inviteUrl,
-        })),
-        hasConfigErrors: sub.configErrors.length > 0,
-      });
-      return;
-    }
-    const [movies, categories] = await Promise.all([loadMiniAppMovies(), loadPublicCategories()]);
+    const [rawMovies, categories] = await Promise.all([loadMiniAppMovies(), loadPublicCategories()]);
+    const movies = rawMovies.map(({ telegramPostUrl: _u, telegramChannelId: _c, telegramMessageId: _m, ...safeMovie }) => ({
+      ...safeMovie,
+      telegramChannelId: '',
+      telegramMessageId: 0,
+      telegramPostUrl: '',
+    }));
     res.json({ ok: true, movies, categories });
   } catch (err) {
     logBot('error', 'miniapp_movies_error', { error: (err as Error).message });
@@ -1222,12 +1365,17 @@ app.post('/api/miniapp/watch', rateLimit(60), async (req: Request, res: Response
     if (!sub.subscribedAll) {
       res.status(403).json({
         ok: false,
-        error: 'Mandatory channel subscription required.',
+        error: sub.hasPendingRequest
+          ? '⏳ Arizangiz ko‘rib chiqilmoqda. Kanal administratori tasdiqlashini kuting.'
+          : 'Filmni tomosha qilish uchun barcha majburiy kanallarga obuna bo‘ling.',
+        hasPendingRequest: sub.hasPendingRequest,
         missing: sub.missing.map((ch) => ({
           id: ch.id,
           title: ch.title,
           channelId: ch.channelId,
           inviteUrl: ch.inviteUrl,
+          channelType: ch.channelType || 'public',
+          status: ch.status,
         })),
         hasConfigErrors: sub.configErrors.length > 0,
       });
@@ -1343,15 +1491,23 @@ app.post('/api/telegram/webhook', rateLimit(180), (req: Request, res: Response) 
   });
 });
 
-// Graceful shutdown for Render restarts
-process.on('SIGTERM', () => {
-  pollingStopFlag = true;
-  logBot('info', 'server_sigterm');
-});
-process.on('SIGINT', () => {
-  pollingStopFlag = true;
-  logBot('info', 'server_sigint');
-});
+// Graceful shutdown for restarts (aborts long-polling immediately to avoid 409 conflicts)
+let httpServer: ReturnType<typeof app.listen> | null = null;
+let isShuttingDown = false;
+function gracefulShutdown(signal: string): void {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  stopPollingLoop();
+  logBot('info', `server_${signal.toLowerCase()}`);
+  if (httpServer) {
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  } else {
+    process.exit(0);
+  }
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 // Mount Vite in dev or serve built assets in production
 async function startServer() {
@@ -1373,7 +1529,7 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer = app.listen(PORT, '0.0.0.0', () => {
     logBot('info', 'server_started', {
       port: PORT,
       env: isProd ? 'production' : 'development',

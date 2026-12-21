@@ -54,6 +54,7 @@ export interface Movie {
   categoryIds: string[];
   durationMinutes: number;
   language: string;
+  quality?: string;
   posterUrl: string;
   telegramChannelId: string;
   telegramMessageId: number;
@@ -86,12 +87,15 @@ export interface Rating {
   updatedAt: string;
 }
 
+export type MandatoryChannelType = 'public' | 'private' | 'join_request';
+
 export interface MandatoryChannel {
   id: string;
   title: string;
   channelId: string;
   username?: string;
   inviteUrl: string;
+  channelType?: MandatoryChannelType;
   isEnabled: boolean;
   sortOrder: number;
   createdAt: string;
