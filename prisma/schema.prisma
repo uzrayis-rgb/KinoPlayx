@@ -1,0 +1,278 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Language {
+  uz
+  ru
+}
+
+enum ChannelType {
+  public
+  private
+  group
+  join_request
+}
+
+enum BroadcastTarget {
+  all
+  premium
+  uz
+  ru
+}
+
+model User {
+  id                  Int                   @id @default(autoincrement())
+  telegramId          BigInt                @unique
+  firstName           String                @default("")
+  lastName            String?
+  username            String?
+  language            Language              @default(uz)
+  isBlocked           Boolean               @default(false)
+  isPremium           Boolean               @default(false)
+  premiumUntil        DateTime?
+  referralCode        String                @unique
+  referredById        Int?
+  referredBy          User?                 @relation("UserReferrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referredUsers       User[]                @relation("UserReferrals")
+  totalRequests       Int                   @default(0)
+  lastActiveAt        DateTime              @default(now())
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  favorites           Favorite[]
+  ratings             Rating[]
+  referralsSent       Referral[]            @relation("Referrer")
+  referralReceived    Referral?             @relation("Referred")
+  premiumHistory      PremiumSubscription[]
+  movieViews          MovieView[]
+  sessionState        SessionState?
+
+  @@index([username])
+  @@index([isPremium, premiumUntil])
+  @@index([lastActiveAt])
+  @@map("users")
+}
+
+model Category {
+  id        Int      @id @default(autoincrement())
+  slug      String   @unique
+  nameUz    String
+  nameRu    String
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  movies    Movie[]
+
+  @@index([sortOrder])
+  @@map("categories")
+}
+
+model Movie {
+  id             Int         @id @default(autoincrement())
+  code           String      @unique
+  title          String
+  description    String      @default("")
+  year           Int
+  genre          String      @default("")
+  categoryId     Int?
+  category       Category?   @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  language       String      @default("O'zbekcha")
+  posterFileId   String?
+  videoFileId    String?
+  quality        String      @default("HD")
+  durationMin    Int?
+  isPremiumOnly  Boolean     @default(false)
+  isPublished    Boolean     @default(true)
+  viewsCount     Int         @default(0)
+  ratingSum      Int         @default(0)
+  ratingCount    Int         @default(0)
+  averageRating  Float       @default(0)
+  createdByTgId  BigInt?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  parts          MoviePart[]
+  favorites      Favorite[]
+  ratings        Rating[]
+  views          MovieView[]
+
+  @@index([title])
+  @@index([genre])
+  @@index([categoryId])
+  @@index([viewsCount])
+  @@index([averageRating])
+  @@index([isPublished, createdAt])
+  @@map("movies")
+}
+
+model MoviePart {
+  id         Int      @id @default(autoincrement())
+  movieId    Int
+  movie      Movie    @relation(fields: [movieId], references: [id], onDelete: Cascade)
+  partNumber Int
+  title      String?
+  fileId     String
+  fileSize   BigInt?
+  duration   Int?
+  createdAt  DateTime @default(now())
+
+  @@unique([movieId, partNumber])
+  @@index([movieId])
+  @@map("movie_parts")
+}
+
+model Channel {
+  id              Int         @id @default(autoincrement())
+  telegramId      String      @unique
+  username        String?
+  title           String
+  inviteLink      String
+  type            ChannelType @default(public)
+  isMandatory     Boolean     @default(true)
+  isActive        Boolean     @default(true)
+  botIsAdmin      Boolean     @default(false)
+  memberCount     Int?
+  lastCheckStatus String?
+  lastCheckedAt   DateTime?
+  sortOrder       Int         @default(0)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@index([isMandatory, isActive, sortOrder])
+  @@map("channels")
+}
+
+model Favorite {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  movieId   Int
+  movie     Movie    @relation(fields: [movieId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, movieId])
+  @@index([userId, createdAt])
+  @@map("favorites")
+}
+
+model Rating {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  movieId   Int
+  movie     Movie    @relation(fields: [movieId], references: [id], onDelete: Cascade)
+  score     Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, movieId])
+  @@index([movieId])
+  @@map("ratings")
+}
+
+model Referral {
+  id            Int      @id @default(autoincrement())
+  referrerId    Int
+  referrer      User     @relation("Referrer", fields: [referrerId], references: [id], onDelete: Cascade)
+  referredId    Int      @unique
+  referred      User     @relation("Referred", fields: [referredId], references: [id], onDelete: Cascade)
+  rewardGranted Boolean  @default(false)
+  rewardDays    Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  @@unique([referrerId, referredId])
+  @@index([referrerId, createdAt])
+  @@map("referrals")
+}
+
+model PremiumSubscription {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  startsAt    DateTime @default(now())
+  expiresAt   DateTime
+  isActive    Boolean  @default(true)
+  source      String   @default("admin")
+  grantedByTg BigInt?
+  note        String?
+  createdAt   DateTime @default(now())
+
+  @@index([userId, isActive, expiresAt])
+  @@map("premium_subscriptions")
+}
+
+model Admin {
+  id         Int      @id @default(autoincrement())
+  telegramId BigInt   @unique
+  role       String   @default("admin")
+  addedByTg  BigInt?
+  note       String?
+  createdAt  DateTime @default(now())
+
+  @@map("admins")
+}
+
+model Advertisement {
+  id             Int             @id @default(autoincrement())
+  text           String
+  photoFileId    String?
+  buttonText     String?
+  buttonUrl      String?
+  targetAudience BroadcastTarget @default(all)
+  sentCount      Int             @default(0)
+  failedCount    Int             @default(0)
+  createdByTg    BigInt
+  createdAt      DateTime        @default(now())
+
+  @@index([createdAt])
+  @@map("advertisements")
+}
+
+model BotSetting {
+  id        Int      @id @default(autoincrement())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+
+  @@map("bot_settings")
+}
+
+model MovieView {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  movieId   Int
+  movie     Movie    @relation(fields: [movieId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([movieId, createdAt])
+  @@index([userId, createdAt])
+  @@map("movie_views")
+}
+
+model SessionState {
+  id        Int      @id @default(autoincrement())
+  userId    Int      @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  flow      String
+  step      String
+  data      Json     @default("{}")
+  updatedAt DateTime @updatedAt
+
+  @@map("session_states")
+}
+
+model ProcessedUpdate {
+  id        BigInt   @id
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("processed_updates")
+}

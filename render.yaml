@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: playx-kino-bot
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install && npx prisma generate && npx prisma migrate deploy
+    startCommand: npm run bot:start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BOT_MODE
+        value: auto
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_USERNAME
+        sync: false
+      - key: ADMIN_IDS
+        value: "5729685293"
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: REFERRAL_REWARD_DAYS
+        value: "3"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: playx-kino-db
+          property: connectionString
+
+databases:
+  - name: playx-kino-db
+    plan: free
+    region: frankfurt
+    databaseName: playx_kino
+    user: playx_user
